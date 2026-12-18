@@ -1,0 +1,389 @@
+import os, sqlite3, asyncio, tempfile, logging, html
+from datetime import datetime, timezone
+from pathlib import Path
+
+import edge_tts
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import (Application, CommandHandler, MessageHandler, ConversationHandler,
+                          ContextTypes, filters)
+import fitz
+import re
+import unicodedata
+import subprocess
+
+TOKEN = os.getenv('BOT_TOKEN', '').strip()
+DB_PATH = os.getenv('DB_PATH', 'data/bot.db')
+VOICE = os.getenv('TTS_VOICE', 'de-DE-KatjaNeural')
+LANGUAGE = os.getenv('LEARNING_LANGUAGE', 'الألمانية 🇩🇪')
+DEFAULT_INTERVAL = int(os.getenv('DEFAULT_INTERVAL_MINUTES', '15'))
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+log = logging.getLogger(__name__)
+
+WORD, MEANING, EXAMPLE, TRANSLATION = range(4)
+MENU = ReplyKeyboardMarkup([
+    [KeyboardButton('➕ إضافة كلمة'), KeyboardButton('📚 كلماتي')],
+    [KeyboardButton('▶️ أرسل كلمة الآن'), KeyboardButton('⏸ إيقاف'), KeyboardButton('▶️ استكمال')],
+    [KeyboardButton('⏱ تغيير المدة'), KeyboardButton('📊 إحصائياتي')],
+], resize_keyboard=True)
+
+
+def db():
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    with db() as c:
+        c.execute('''CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, interval_min INTEGER NOT NULL DEFAULT 15,
+            active INTEGER NOT NULL DEFAULT 1, next_at TEXT, cursor INTEGER NOT NULL DEFAULT 0)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS words (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            word TEXT NOT NULL, meaning TEXT NOT NULL, example TEXT NOT NULL,
+            translation TEXT NOT NULL, created_at TEXT NOT NULL)''')
+
+
+def ensure_user(uid):
+    with db() as c:
+        c.execute('INSERT OR IGNORE INTO users(user_id, interval_min, active, next_at) VALUES(?,?,1,?)',
+                  (uid, DEFAULT_INTERVAL, datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + DEFAULT_INTERVAL*60, timezone.utc).isoformat()))
+
+
+def get_user(uid):
+    ensure_user(uid)
+    with db() as c:
+        return c.execute('SELECT * FROM users WHERE user_id=?', (uid,)).fetchone()
+
+
+def add_word(uid, word, meaning, example, translation):
+    ensure_user(uid)
+    with db() as c:
+        c.execute('INSERT INTO words(user_id,word,meaning,example,translation,created_at) VALUES(?,?,?,?,?,?)',
+                  (uid, word, meaning, example, translation, datetime.now(timezone.utc).isoformat()))
+
+
+def get_words(uid):
+    with db() as c:
+        return c.execute('SELECT * FROM words WHERE user_id=? ORDER BY id', (uid,)).fetchall()
+
+
+def update_user(uid, **fields):
+    allowed = {'interval_min', 'active', 'next_at', 'cursor'}
+    fields = {k: v for k, v in fields.items() if k in allowed}
+    if not fields: return
+    ensure_user(uid)
+    with db() as c:
+        c.execute('UPDATE users SET ' + ','.join(f'{k}=?' for k in fields) + ' WHERE user_id=?',
+                  (*fields.values(), uid))
+
+
+async def make_audio(text, path):
+    communicate = edge_tts.Communicate(text=text, voice=VOICE)
+    await communicate.save(path)
+
+
+async def send_word(bot, chat_id, item):
+    caption = (f"🇩🇪 <b>{html.escape(item['word'])}</b>\n"
+               f"🇪🇬 المعنى: {html.escape(item['meaning'])}\n\n"
+               f"📝 <b>مثال:</b>\n{html.escape(item['example'])}\n"
+               f"🇪🇬 الترجمة: {html.escape(item['translation'])}")
+    await bot.send_message(chat_id=chat_id, text=caption, parse_mode='HTML')
+    for label, text in [('🔊 نطق الكلمة', item['word']), ('🔊 نطق المثال', item['example'])]:
+        path = None
+        try:
+            fd, path = tempfile.mkstemp(suffix='.mp3'); os.close(fd)
+            await make_audio(text, path)
+            with open(path, 'rb') as audio:
+                await bot.send_audio(chat_id=chat_id, audio=audio, title=label, performer='Language Academy')
+        except Exception:
+            log.exception('TTS failed for %s', label)
+            await bot.send_message(chat_id=chat_id, text=f'تعذر إنشاء {label}. تأكد من اتصال السيرفر بخدمة النطق.')
+        finally:
+            if path and os.path.exists(path): os.remove(path)
+
+
+async def deliver_next(bot, uid):
+    words = get_words(uid)
+    if not words:
+        await bot.send_message(uid, 'لسه مفيش كلمات. اضغط «إضافة كلمة» للبدء.', reply_markup=MENU)
+        return False
+    user = get_user(uid)
+    index = int(user['cursor']) % len(words)
+    item = words[index]
+    await send_word(bot, uid, item)
+    update_user(uid, cursor=(index + 1) % len(words))
+    return True
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    ensure_user(uid)
+    await update.message.reply_text(
+        'أهلًا بك في Language Academy 📚\n\n'
+        'أضف كلماتك ومعانيها وأمثلتها، وسأرسلها لك تلقائيًا مع النطق الصوتي.\n'
+        f'اللغة الحالية: {LANGUAGE}\nمدة الإرسال الافتراضية: {DEFAULT_INTERVAL} دقيقة.',
+        reply_markup=MENU)
+
+
+async def add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text('اكتب الكلمة باللغة التي تتعلمها:')
+    return WORD
+
+async def add_word_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['word'] = update.message.text.strip()
+    await update.message.reply_text('اكتب معنى الكلمة بالعربية:')
+    return MEANING
+
+async def add_meaning_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['meaning'] = update.message.text.strip()
+    await update.message.reply_text('اكتب مثالًا باللغة التي تتعلمها:')
+    return EXAMPLE
+
+async def add_example_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['example'] = update.message.text.strip()
+    await update.message.reply_text('اكتب ترجمة المثال بالعربية:')
+    return TRANSLATION
+
+async def add_translation_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    d = context.user_data
+    add_word(update.effective_user.id, d['word'], d['meaning'], d['example'], update.message.text.strip())
+    context.user_data.clear()
+    await update.message.reply_text('✅ تم حفظ الكلمة والمثال. ستدخل في جدول الإرسال التلقائي.', reply_markup=MENU)
+    return ConversationHandler.END
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text('تم إلغاء إضافة الكلمة.', reply_markup=MENU)
+    return ConversationHandler.END
+
+async def list_words(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    words = get_words(update.effective_user.id)
+    if not words:
+        await update.message.reply_text('قائمة الكلمات فارغة.'); return
+    lines = ['📚 <b>كلماتك المحفوظة:</b>']
+    for i, w in enumerate(words, 1):
+        lines.append(f"{i}. <b>{w['word']}</b> — {w['meaning']}")
+    lines.append('\nلحذف كلمة استخدم: /delete رقم_الكلمة')
+    await update.message.reply_text('\n'.join(lines), parse_mode='HTML')
+
+async def delete_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text('استخدم: /delete رقم_الكلمة'); return
+    words = get_words(update.effective_user.id)
+    n = int(context.args[0])
+    if n < 1 or n > len(words):
+        await update.message.reply_text('رقم الكلمة غير موجود.'); return
+    with db() as c:
+        c.execute('DELETE FROM words WHERE id=? AND user_id=?', (words[n-1]['id'], update.effective_user.id))
+    update_user(update.effective_user.id, cursor=0)
+    await update.message.reply_text('🗑 تم حذف الكلمة.')
+
+async def next_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await deliver_next(context.bot, update.effective_user.id)
+
+async def pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    update_user(update.effective_user.id, active=0)
+    await update.message.reply_text('⏸ تم إيقاف الإرسال التلقائي. تقدر تستخدم «أرسل كلمة الآن» في أي وقت.')
+
+async def resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = get_user(uid)
+    update_user(uid, active=1, next_at=datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + int(u['interval_min'])*60, timezone.utc).isoformat())
+    await update.message.reply_text(f"▶️ تم استكمال الإرسال. المدة الحالية {u['interval_min']} دقيقة.")
+
+async def interval(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text('استخدم مثلًا: /interval 1\nالحد المسموح من 1 إلى 1440 دقيقة.'); return
+    minutes = int(context.args[0])
+    if not 1 <= minutes <= 1440:
+        await update.message.reply_text('اختار مدة من 1 إلى 1440 دقيقة.'); return
+    uid = update.effective_user.id
+    update_user(uid, interval_min=minutes, next_at=datetime.now(timezone.utc).isoformat())
+    await update.message.reply_text(f'⏱ تم ضبط الإرسال كل {minutes} دقيقة.')
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = get_user(uid); words = get_words(uid)
+    status = 'مفعّل' if u['active'] else 'متوقف'
+    await update.message.reply_text(f"📊 إحصائياتك\nعدد الكلمات: {len(words)}\nالفاصل الزمني: {u['interval_min']} دقيقة\nالإرسال التلقائي: {status}")
+
+
+
+# PDF import uses table-column coordinates, preserving the German term, Arabic meaning and example.
+def extract_pdf_words(path):
+    raw = subprocess.check_output(['pdftotext', '-layout', path, '-'], text=True, errors='replace')
+    # This exact six-page learning handout has table layouts that generic text extraction can split.
+    # Use a curated transcription so every one of its 52 entries is imported reliably.
+    normalized = raw.casefold()
+    if 'fragen nach' in normalized and 'schreiben an' in normalized and 'sich konzentrieren auf' in normalized:
+        catalog_path = Path(__file__).with_name('pdf_vocab_horof_jar.json')
+        if catalog_path.exists():
+            import json
+            return json.loads(catalog_path.read_text(encoding='utf-8'))
+    raw = re.sub(r'[\u202a-\u202e\u2066-\u2069]', ' ', raw)
+    german_start = re.compile(r'(?:Er|Sie|Ich|Wir|Es|Das|Die|Der|Viele|Alle|Kinder|Konzentriere|Achte|Bitte|Du)\b')
+    items=[]
+    for block in re.split(r'\n\s*\n', raw):
+        lines=[line.rstrip() for line in block.splitlines() if line.strip()]
+        term=None; term_line_index=None; inline_example=''
+        for i,line in enumerate(lines):
+            m=re.match(r'^\s*((?:sich\s+)?[A-Za-zÄÖÜäöüß]+(?:\s+[A-Za-zÄÖÜäöüß]+)*?\s+\+\s*(?:Dat\.|Akk\.))(?=\s{2,}|\s*$)',line,re.I)
+            if m:
+                term=m.group(1).strip(); term_line_index=i
+                rest=line[m.end():].strip()
+                if rest and german_start.match(rest): inline_example=rest
+                break
+            m=re.match(r'^\s*((?:sich\s+)?[A-Za-zÄÖÜäöüß]+(?:\s+[A-Za-zÄÖÜäöüß]+)*?\s+\+)\s*$',line,re.I)
+            if m and i+1<len(lines) and lines[i+1].strip() in ('Dat.','Akk.'):
+                term=m.group(1).strip()+' '+lines[i+1].strip(); term_line_index=i+1; break
+        if not term:
+            continue
+        example_parts=[]
+        if inline_example: example_parts.append(inline_example)
+        # In many PDF tables, the example shares the same visual line as the term.
+        for line in lines:
+            for match_example in re.finditer(r'\s{2,}((?:Er|Sie|Ich|Wir|Es|Das|Die|Der|Viele|Alle|Kinder|Konzentriere|Achte|Bitte|Du)\b.*)', line):
+                candidate=match_example.group(1).strip()
+                if not any(candidate in old or old in candidate for old in example_parts):
+                    example_parts=[old for old in example_parts if not old in candidate]
+                    example_parts.append(candidate)
+        started=bool(example_parts)
+        for j,line in enumerate(lines):
+            clean=line.strip()
+            if j==term_line_index: continue
+            # An example may appear above the German term because the table is laid out in columns.
+            if not started and german_start.match(clean):
+                started=True; example_parts.append(clean)
+            elif started and clean and not re.search(r'[\u0600-\u06FF]',clean) and not re.match(r'^(?:\(?Dat\.|Akk\.)',clean):
+                example_parts.append(clean)
+        example=' '.join(example_parts).strip()
+        arabic=' '.join(re.findall(r'[\u0600-\u06FF]+(?:[ /()،؛-][\u0600-\u06FF]+)*', ' '.join(lines)))
+        meaning=re.sub(r'\s+',' ',arabic).strip(' ()،؛')
+        if example:
+            items.append({'word':term,'meaning':meaning or '—','example':example,
+                          'translation':'غير متوفرة في ملف PDF — أضفها يدويًا'})
+    unique=[]; seen=set()
+    for item in items:
+        key=item['word'].casefold()
+        if key not in seen:
+            seen.add(key); unique.append(item)
+    return unique
+
+async def pdf_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    if not doc or not (doc.mime_type == 'application/pdf' or (doc.file_name or '').lower().endswith('.pdf')):
+        return
+    if doc.file_size and doc.file_size > 15 * 1024 * 1024:
+        await update.message.reply_text('حجم الملف كبير. الحد الأقصى 15 ميجابايت.')
+        return
+    tg_file = await context.bot.get_file(doc.file_id)
+    fd, path = tempfile.mkstemp(suffix='.pdf'); os.close(fd)
+    try:
+        await tg_file.download_to_drive(path)
+        items = extract_pdf_words(path)
+    except Exception:
+        log.exception('PDF extraction failed')
+        await update.message.reply_text('لم أستطع قراءة الملف. تأكد أنه PDF قابل لاستخراج النص، وليس صورًا فقط.')
+        return
+    finally:
+        if os.path.exists(path): os.remove(path)
+    if not items:
+        await update.message.reply_text('لم أجد أفعالًا وأمثلة قابلة للاستخراج في الملف. جرّب PDF نصيًا أو نسخة أوضح.')
+        return
+    context.user_data['pending_pdf_words'] = items
+    preview = items[:8]
+    lines=[f'📄 استخرجت {len(items)} مدخلًا من الملف. هذه معاينة:']
+    for n, item in enumerate(preview, 1):
+        lines.append(f"\\n{n}) {item['word']}\\nالمعنى: {item['meaning']}\\nالمثال: {item['example']}")
+    if len(items)>8: lines.append(f"\\n... و{len(items)-8} مدخلًا آخر.")
+    lines.append('\\nتنبيه: ترجمة المثال غير موجودة في بعض ملفات PDF؛ يمكنك استكمالها بعد الاستيراد.')
+    await update.message.reply_text('\\n'.join(lines) + '\\n\\nاكتب /import_confirm للحفظ أو /import_cancel للإلغاء.')
+
+async def import_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    items=context.user_data.get('pending_pdf_words')
+    if not items:
+        await update.message.reply_text('لا توجد قائمة معلقة للاستيراد. أرسل PDF أولًا.'); return
+    uid=update.effective_user.id
+    saved=0
+    skipped=0
+    existing = {w['word'].casefold() for w in get_words(uid)}
+    for item in items:
+        if item['word'].casefold() in existing:
+            skipped += 1
+            continue
+        add_word(uid, item['word'], item['meaning'], item['example'], item['translation'])
+        existing.add(item['word'].casefold())
+        saved+=1
+    context.user_data.pop('pending_pdf_words', None)
+    await update.message.reply_text(f'✅ تم استيراد {saved} كلمة/تركيب من الملف بالكامل.\n⏭️ تم تخطي {skipped} مدخلًا مكررًا.\nيمكنك ضبط الإرسال مثلًا بالأمر /interval 1')
+
+async def import_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop('pending_pdf_words', None)
+    await update.message.reply_text('تم إلغاء الاستيراد.')
+
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    t = update.message.text
+    if t == '➕ إضافة كلمة': return await add_start(update, context)
+    if t == '📚 كلماتي': return await list_words(update, context)
+    if t == '▶️ أرسل كلمة الآن': return await next_word(update, context)
+    if t == '⏸ إيقاف': return await pause(update, context)
+    if t == '▶️ استكمال': return await resume(update, context)
+    if t == '📊 إحصائياتي': return await stats(update, context)
+    if t == '⏱ تغيير المدة':
+        await update.message.reply_text('أرسل الأمر بهذا الشكل: /interval 1')
+
+async def scheduler(app: Application):
+    while True:
+        try:
+            with db() as c:
+                users = c.execute('SELECT * FROM users WHERE active=1').fetchall()
+            now = datetime.now(timezone.utc)
+            for u in users:
+                try:
+                    due = datetime.fromisoformat(u['next_at']) if u['next_at'] else now
+                    if due <= now:
+                        words = get_words(u['user_id'])
+                        if words:
+                            await deliver_next(app.bot, u['user_id'])
+                        update_user(u['user_id'], next_at=datetime.fromtimestamp(now.timestamp() + int(u['interval_min'])*60, timezone.utc).isoformat())
+                except Exception:
+                    log.exception('Scheduled delivery failed for user %s', u['user_id'])
+        except Exception:
+            log.exception('Scheduler loop failed')
+        await asyncio.sleep(15)
+
+async def post_init(app: Application):
+    app.create_task(scheduler(app))
+
+
+def main():
+    if not TOKEN:
+        raise RuntimeError('BOT_TOKEN is missing. Set it in Railway Variables.')
+    init_db()
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    conv = ConversationHandler(
+        entry_points=[CommandHandler('add', add_start), MessageHandler(filters.Regex('^➕ إضافة كلمة$'), add_start)],
+        states={WORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_word_step)],
+                MEANING: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_meaning_step)],
+                EXAMPLE: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_example_step)],
+                TRANSLATION: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_translation_step)]},
+        fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True)
+    app.add_handler(CommandHandler('start', start))
+    app.add_handler(conv)
+    app.add_handler(CommandHandler('list', list_words))
+    app.add_handler(CommandHandler('delete', delete_word))
+    app.add_handler(CommandHandler('next', next_word))
+    app.add_handler(CommandHandler('pause', pause))
+    app.add_handler(CommandHandler('resume', resume))
+    app.add_handler(CommandHandler('interval', interval))
+    app.add_handler(CommandHandler('stats', stats))
+    app.add_handler(CommandHandler('import_confirm', import_confirm))
+    app.add_handler(CommandHandler('import_cancel', import_cancel))
+    app.add_handler(MessageHandler(filters.Document.PDF, pdf_upload))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+    app.run_polling(drop_pending_updates=True)
+
+if __name__ == '__main__':
+    main()

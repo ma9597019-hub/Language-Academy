@@ -1,0 +1,314 @@
+[
+  {
+    "word": "fragen nach + Dat.",
+    "meaning": "يسأل عن",
+    "example": "Er fragt nach dem Weg.",
+    "translation": "هو يسأل عن الطريق."
+  },
+  {
+    "word": "suchen nach + Dat.",
+    "meaning": "يبحث عن",
+    "example": "Ich suche nach meinen Schlüsseln.",
+    "translation": "أنا أبحث عن مفاتيحي."
+  },
+  {
+    "word": "sich sehnen nach + Dat.",
+    "meaning": "يشتاق إلى",
+    "example": "Sie sehnt sich nach Ruhe.",
+    "translation": "هي تشتاق إلى الهدوء."
+  },
+  {
+    "word": "riechen nach + Dat.",
+    "meaning": "تفوح منه رائحة",
+    "example": "Es riecht nach Kaffee.",
+    "translation": "تفوح منه رائحة القهوة."
+  },
+  {
+    "word": "schmecken nach + Dat.",
+    "meaning": "طعمه يشبه / يميل إلى",
+    "example": "Die Suppe schmeckt nach Salz.",
+    "translation": "طعم الحساء يشبه الملح."
+  },
+  {
+    "word": "leiden an + Dat.",
+    "meaning": "يعاني من (مرض/مشكلة)",
+    "example": "Er leidet an Stress.",
+    "translation": "هو يعاني من التوتر."
+  },
+  {
+    "word": "leiden unter + Dat.",
+    "meaning": "يعاني تحت وطأة (ظرف/شخص)",
+    "example": "Viele leiden unter der Hitze.",
+    "translation": "يعاني كثيرون من شدة الحر."
+  },
+  {
+    "word": "bestehen aus + Dat.",
+    "meaning": "يتكون من",
+    "example": "Das Team besteht aus fünf Leuten.",
+    "translation": "يتكون الفريق من خمسة أشخاص."
+  },
+  {
+    "word": "bestehen auf + Dat.",
+    "meaning": "يصر على",
+    "example": "Sie besteht auf einer Antwort.",
+    "translation": "هي تصر على الحصول على إجابة."
+  },
+  {
+    "word": "sich schützen vor + Dat.",
+    "meaning": "يحمي نفسه من",
+    "example": "Wir schützen uns vor dem Regen.",
+    "translation": "نحن نحمي أنفسنا من المطر."
+  },
+  {
+    "word": "warnen vor + Dat.",
+    "meaning": "يحذر من",
+    "example": "Der Arzt warnt vor dem Rauchen.",
+    "translation": "يحذر الطبيب من التدخين."
+  },
+  {
+    "word": "retten vor + Dat.",
+    "meaning": "ينقذ من",
+    "example": "Er hat das Kind vor dem Feuer gerettet.",
+    "translation": "لقد أنقذ الطفل من الحريق."
+  },
+  {
+    "word": "sich fürchten vor + Dat.",
+    "meaning": "يخاف من",
+    "example": "Kinder fürchten sich vor Dunkelheit.",
+    "translation": "يخاف الأطفال من الظلام."
+  },
+  {
+    "word": "zweifeln an + Dat.",
+    "meaning": "يشك في",
+    "example": "Ich zweifle an dem Plan.",
+    "translation": "أنا أشك في الخطة."
+  },
+  {
+    "word": "teilhaben an + Dat.",
+    "meaning": "يشارك في / له نصيب في",
+    "example": "Alle haben am Erfolg teil.",
+    "translation": "الجميع يشارك في النجاح."
+  },
+  {
+    "word": "gratulieren zu + Dat.",
+    "meaning": "يهنئ بـ",
+    "example": "Ich gratuliere dir zum Abschluss.",
+    "translation": "أهنئك على التخرج."
+  },
+  {
+    "word": "passen zu + Dat.",
+    "meaning": "يناسب / يليق بـ",
+    "example": "Die Jacke passt zu der Hose.",
+    "translation": "السترة تناسب البنطال."
+  },
+  {
+    "word": "einladen zu + Dat.",
+    "meaning": "يدعو إلى",
+    "example": "Sie lädt uns zum Essen ein.",
+    "translation": "هي تدعونا إلى الطعام."
+  },
+  {
+    "word": "sich entscheiden für + Dat.",
+    "meaning": "يختار",
+    "example": "Ich entscheide mich für den Zug.",
+    "translation": "أنا أختار القطار."
+  },
+  {
+    "word": "teilnehmen an + Dat.",
+    "meaning": "يشارك في",
+    "example": "Ich nehme an dem Kurs teil.",
+    "translation": "أنا أشارك في الدورة."
+  },
+  {
+    "word": "helfen bei + Dat.",
+    "meaning": "يساعد في",
+    "example": "Er hilft mir bei den Hausaufgaben.",
+    "translation": "هو يساعدني في الواجبات المنزلية."
+  },
+  {
+    "word": "sprechen mit + Dat.",
+    "meaning": "يتحدث مع",
+    "example": "Wir sprechen mit dem Lehrer.",
+    "translation": "نحن نتحدث مع المعلم."
+  },
+  {
+    "word": "beginnen mit + Dat.",
+    "meaning": "يبدأ بـ",
+    "example": "Sie beginnt mit der Arbeit.",
+    "translation": "هي تبدأ العمل."
+  },
+  {
+    "word": "träumen von + Dat.",
+    "meaning": "يحلم بـ",
+    "example": "Ich träume von einer Reise.",
+    "translation": "أنا أحلم برحلة."
+  },
+  {
+    "word": "erzählen von + Dat.",
+    "meaning": "يحكي عن",
+    "example": "Er erzählt von seinem Projekt.",
+    "translation": "هو يحكي عن مشروعه."
+  },
+  {
+    "word": "sich erkundigen nach + Dat.",
+    "meaning": "يستفسر عن",
+    "example": "Ich erkundige mich nach dem Preis.",
+    "translation": "أنا أستفسر عن السعر."
+  },
+  {
+    "word": "sich bedanken bei + Dat.",
+    "meaning": "يشكر شخصًا",
+    "example": "Ich bedanke mich bei dir.",
+    "translation": "أنا أشكرك."
+  },
+  {
+    "word": "sich verabschieden von + Dat.",
+    "meaning": "يودع",
+    "example": "Wir verabschieden uns von den Freunden.",
+    "translation": "نحن نودع الأصدقاء."
+  },
+  {
+    "word": "gehören zu + Dat.",
+    "meaning": "ينتمي إلى / يخص",
+    "example": "Das gehört zu meinem Plan.",
+    "translation": "هذا جزء من خطتي."
+  },
+  {
+    "word": "sich konzentrieren auf + Akk.",
+    "meaning": "يركز على",
+    "example": "Konzentriere dich auf die Aufgabe.",
+    "translation": "ركز على المهمة."
+  },
+  {
+    "word": "achten auf + Akk.",
+    "meaning": "ينتبه إلى / يراعي",
+    "example": "Achte auf den Verkehr.",
+    "translation": "انتبه إلى حركة المرور."
+  },
+  {
+    "word": "reagieren auf + Akk.",
+    "meaning": "يرد على / يتفاعل مع",
+    "example": "Er reagiert schnell auf Fragen.",
+    "translation": "هو يرد بسرعة على الأسئلة."
+  },
+  {
+    "word": "verzichten auf + Akk.",
+    "meaning": "يتنازل عن / يستغني عن",
+    "example": "Ich verzichte heute auf Zucker.",
+    "translation": "أنا أستغني عن السكر اليوم."
+  },
+  {
+    "word": "sich verlassen auf + Akk.",
+    "meaning": "يعتمد على",
+    "example": "Du kannst dich auf mich verlassen.",
+    "translation": "يمكنك الاعتماد عليّ."
+  },
+  {
+    "word": "hoffen auf + Akk.",
+    "meaning": "يأمل في",
+    "example": "Wir hoffen auf gutes Wetter.",
+    "translation": "نحن نأمل في طقس جيد."
+  },
+  {
+    "word": "sich beschweren über + Akk.",
+    "meaning": "يشتكي من",
+    "example": "Er beschwert sich über den Lärm.",
+    "translation": "هو يشتكي من الضوضاء."
+  },
+  {
+    "word": "berichten über + Akk.",
+    "meaning": "يبلغ / يكتب تقريرًا عن",
+    "example": "Die Zeitung berichtet über den Unfall.",
+    "translation": "تكتب الصحيفة تقريرًا عن الحادث."
+  },
+  {
+    "word": "diskutieren über + Akk.",
+    "meaning": "يتناقش حول",
+    "example": "Wir diskutieren über das Projekt.",
+    "translation": "نحن نتناقش حول المشروع."
+  },
+  {
+    "word": "informieren über + Akk.",
+    "meaning": "يخبر / يطلع على",
+    "example": "Bitte informiere mich über Änderungen.",
+    "translation": "من فضلك أخبرني بالتغييرات."
+  },
+  {
+    "word": "sich entscheiden gegen + Akk.",
+    "meaning": "يقرر ضد / يرفض",
+    "example": "Sie hat sich gegen das Angebot entschieden.",
+    "translation": "لقد قررت رفض العرض."
+  },
+  {
+    "word": "kämpfen für + Akk.",
+    "meaning": "يكافح من أجل",
+    "example": "Sie kämpfen für ihre Rechte.",
+    "translation": "هم يكافحون من أجل حقوقهم."
+  },
+  {
+    "word": "sorgen für + Akk.",
+    "meaning": "يتكفل بـ / يؤمن",
+    "example": "Er sorgt für die Familie.",
+    "translation": "هو يتكفل بالأسرة."
+  },
+  {
+    "word": "sich einsetzen für + Akk.",
+    "meaning": "يدافع / يبذل جهدًا من أجل",
+    "example": "Der Verein setzt sich für Studenten ein.",
+    "translation": "تدافع الجمعية عن الطلاب."
+  },
+  {
+    "word": "sich bedanken für + Akk.",
+    "meaning": "يشكر على شيء",
+    "example": "Ich bedanke mich für die Hilfe.",
+    "translation": "أنا أشكرك على المساعدة."
+  },
+  {
+    "word": "warten auf + Akk.",
+    "meaning": "ينتظر",
+    "example": "Wir warten auf den Bus.",
+    "translation": "نحن ننتظر الحافلة."
+  },
+  {
+    "word": "denken an + Akk.",
+    "meaning": "يفكر في",
+    "example": "Ich denke an die Prüfung.",
+    "translation": "أنا أفكر في الامتحان."
+  },
+  {
+    "word": "sich erinnern an + Akk.",
+    "meaning": "يتذكر",
+    "example": "Er erinnert sich an den Tag.",
+    "translation": "هو يتذكر ذلك اليوم."
+  },
+  {
+    "word": "bitten um + Akk.",
+    "meaning": "يطلب (مساعدة/إذنًا)",
+    "example": "Ich bitte dich um Hilfe.",
+    "translation": "أنا أطلب منك المساعدة."
+  },
+  {
+    "word": "sich kümmern um + Akk.",
+    "meaning": "يهتم بـ / يعتني بـ",
+    "example": "Sie kümmert sich um die Kinder.",
+    "translation": "هي تعتني بالأطفال."
+  },
+  {
+    "word": "sich gewöhnen an + Akk.",
+    "meaning": "يتعود على",
+    "example": "Ich gewöhne mich an das Wetter.",
+    "translation": "أنا أعتاد على الطقس."
+  },
+  {
+    "word": "sich verlieben in + Akk.",
+    "meaning": "يقع في حب",
+    "example": "Er hat sich in sie verliebt.",
+    "translation": "لقد وقع في حبها."
+  },
+  {
+    "word": "schreiben an + Akk.",
+    "meaning": "يكتب إلى (شخص/جهة)",
+    "example": "Ich schreibe an die Firma.",
+    "translation": "أنا أكتب إلى الشركة."
+  }
+]

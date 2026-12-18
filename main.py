@@ -8,7 +8,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, Conversati
 TOKEN=os.getenv('BOT_TOKEN','').strip(); DB_PATH=os.getenv('DB_PATH','data/bot.db')
 VOICE=os.getenv('TTS_VOICE','de-DE-KatjaNeural'); LANGUAGE=os.getenv('LEARNING_LANGUAGE','الألمانية 🇩🇪')
 DEFAULT_INTERVAL=int(os.getenv('DEFAULT_INTERVAL_MINUTES','15'))
-DEEPSEEK_API_KEY=os.getenv('DEEPSEEK_API_KEY','').strip(); DEEPSEEK_MODEL=os.getenv('DEEPSEEK_MODEL','deepseek-chat').strip()
+DEEPSEEK_API_KEY=os.getenv('DEEPSEEK_API_KEY','').strip(); DEEPSEEK_MODEL=os.getenv('DEEPSEEK_MODEL','deepseek-flash').strip()
 DEEPSEEK_BASE_URL=os.getenv('DEEPSEEK_BASE_URL','https://api.deepseek.com/chat/completions').strip()
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s'); log=logging.getLogger(__name__)
 WORD,MEANING,EXAMPLE,TRANSLATION=range(4)
@@ -47,7 +47,23 @@ def update_user(uid,**fields):
         ensure_user(uid)
         with db() as c: c.execute('UPDATE users SET '+','.join(f'{k}=?' for k in fields)+' WHERE user_id=?',(*fields.values(),uid))
 
-async def make_audio(text,path): await edge_tts.Communicate(text=text,voice=VOICE).save(path)
+async def make_audio(text,path):
+    # Try the configured voice first, then a second German voice if Edge TTS rejects it.
+    voices=[]
+    for v in (VOICE, 'de-DE-KatjaNeural', 'de-DE-ConradNeural'):
+        if v and v not in voices: voices.append(v)
+    last_error=None
+    for voice in voices:
+        try:
+            communicate=edge_tts.Communicate(text=text, voice=voice)
+            await asyncio.wait_for(communicate.save(path), timeout=75)
+            if os.path.exists(path) and os.path.getsize(path)>500:
+                return
+            raise RuntimeError('Edge TTS returned an empty audio file')
+        except Exception as exc:
+            last_error=exc
+            log.warning('TTS voice %s failed: %s', voice, exc)
+    raise RuntimeError(f'All German TTS voices failed: {last_error}')
 
 def word_keyboard(i):
     return InlineKeyboardMarkup([[InlineKeyboardButton('🔊 نطق الكلمة',callback_data=f'audio:w:{i}'),InlineKeyboardButton('🔊 نطق المثال',callback_data=f'audio:e:{i}')],[InlineKeyboardButton('🤖 شرح AI',callback_data=f'ai:{i}'),InlineKeyboardButton('🧠 اختبر نفسك',callback_data=f'quiz:{i}')],[InlineKeyboardButton('⭐ حفظ للمراجعة',callback_data=f'save:{i}'),InlineKeyboardButton('➡️ الكلمة التالية',callback_data='next')]])
@@ -66,12 +82,38 @@ def get_favorite_words(uid):
     with db() as c: return c.execute('SELECT w.* FROM words w JOIN favorites f ON f.word_id=w.id WHERE f.user_id=? ORDER BY w.id',(uid,)).fetchall()
 
 async def call_deepseek(messages):
-    if not DEEPSEEK_API_KEY: raise RuntimeError('DEEPSEEK_API_KEY غير مضبوط في Railway Variables')
-    payload=json.dumps({'model':DEEPSEEK_MODEL,'messages':messages,'temperature':0.1,'max_tokens':4000}).encode()
-    req=urllib.request.Request(DEEPSEEK_BASE_URL,data=payload,headers={'Authorization':f'Bearer {DEEPSEEK_API_KEY}','Content-Type':'application/json'},method='POST')
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError('DEEPSEEK_API_KEY غير موجود في Railway Variables')
+    payload=json.dumps({
+        'model':DEEPSEEK_MODEL,
+        'messages':messages,
+        'temperature':0.1,
+        'max_tokens':4000,
+        'thinking':{'type':'disabled'}
+    }, ensure_ascii=False).encode('utf-8')
+    req=urllib.request.Request(
+        DEEPSEEK_BASE_URL, data=payload,
+        headers={'Authorization':f'Bearer {DEEPSEEK_API_KEY}','Content-Type':'application/json'},
+        method='POST'
+    )
     def request():
-        with urllib.request.urlopen(req,timeout=45) as response: return json.loads(response.read().decode())
-    result=await asyncio.to_thread(request); return result['choices'][0]['message']['content'].strip()
+        try:
+            with urllib.request.urlopen(req,timeout=75) as response:
+                body=response.read().decode('utf-8','replace')
+        except urllib.error.HTTPError as exc:
+            detail=exc.read().decode('utf-8','replace')[:1200]
+            raise RuntimeError(f'DeepSeek HTTP {exc.code}: {detail}') from exc
+        except Exception as exc:
+            raise RuntimeError(f'DeepSeek connection error: {type(exc).__name__}: {exc}') from exc
+        try:
+            data=json.loads(body)
+            content=data['choices'][0]['message'].get('content')
+            if not content or not str(content).strip():
+                raise RuntimeError(f'DeepSeek returned empty content: {body[:500]}')
+            return str(content).strip()
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f'Unexpected DeepSeek response: {body[:1000]}') from exc
+    return await asyncio.to_thread(request)
 
 async def explain_with_ai(update,context,item,question=None):
     if not DEEPSEEK_API_KEY:
@@ -81,8 +123,10 @@ async def explain_with_ai(update,context,item,question=None):
     try:
         answer=await call_deepseek([{'role':'system','content':system},{'role':'user','content':question or 'اشرح الكلمة ومثالها والقاعدة الموجودة في بياناتها.'}])
         await update.effective_message.reply_text('🤖 <b>شرح المدرس</b>\n\n'+html.escape(answer),parse_mode='HTML')
-    except Exception:
-        log.exception('DeepSeek request failed'); await update.effective_message.reply_text('تعذر الحصول على شرح AI. راجع إعدادات DeepSeek.')
+    except Exception as exc:
+        log.exception('DeepSeek request failed')
+        detail=str(exc).replace(DEEPSEEK_API_KEY,'[API KEY]')[:500]
+        await update.effective_message.reply_text('تعذر الحصول على شرح AI. سبب المشكلة:\n'+html.escape(detail))
 
 async def send_audio_for_item(bot,chat_id,item,kind):
     path=None
@@ -288,17 +332,20 @@ def normalize_key(value):
     return re.sub(r'[^a-z0-9\u0600-\u06ff]+','',value)
 
 def _simple_line_extract(raw):
-    """Fallback for common free-form lines such as Haus - منزل or Haus: منزل."""
+    """Offline fallback for common German/Arabic pairs in loosely formatted text."""
     out=[]
     for line in raw.splitlines():
         line=clean_cell(line)
-        if not line or len(line)>500: continue
-        parts=re.split(r'\s*(?:\||\t|;|\s+[—–-]\s+|\s*:\s*)\s*',line, maxsplit=3)
-        if len(parts)<2: continue
-        de=next((x for x in parts if re.search(r'[A-Za-zÄÖÜäöüß]',x)), '')
+        if not line or len(line)>700: continue
+        # Split table cells and common separators without requiring header names.
+        parts=[clean_cell(x) for x in re.split(r'\s*(?:\||\t|;|\s+[—–-]\s+|\s*:\s*)\s*',line, maxsplit=5) if clean_cell(x)]
+        de=next((x for x in parts if re.search(r'[A-Za-zÄÖÜäöüß]',x) and not re.search(r'[\u0600-\u06ff]',x)), '')
         ar=next((x for x in parts if re.search(r'[\u0600-\u06ff]',x)), '')
-        if de and ar and len(de)<=100 and len(ar)<=180:
-            out.append({'word':de,'meaning':ar,'example':'—','translation':'غير متوفرة في الملف'})
+        if de and ar and len(de)<=120 and len(ar)<=220:
+            # Keep the German phrase only, not a whole mixed explanatory sentence.
+            de=re.sub(r'\s*\([^)]*\)\s*',' ',de).strip(' .,:;–—-')
+            if de:
+                out.append({'word':de,'meaning':ar,'example':'—','translation':'غير متوفرة في الملف'})
     return out
 
 async def extract_upload_words_smart(path, ext):
@@ -360,7 +407,14 @@ async def file_upload(update:Update,context:ContextTypes.DEFAULT_TYPE):
     for item in items:
         key=item['word'].casefold()
         if key not in seen: seen.add(key); unique.append(item)
-    if not unique: await update.message.reply_text('لم أستطع تحديد كلمات ألمانية ومعانيها. تأكد من وجود نص واضح داخل الملف، أو أضف DEEPSEEK_API_KEY في Railway. إذا كان PDF مصورًا فتأكد من تثبيت OCR في Dockerfile.'); return
+    if not unique:
+        await update.message.reply_text(
+            'لم يتم العثور على كلمات قابلة للاستيراد.\n'
+            f'حالة AI: {"مفعّل" if DEEPSEEK_API_KEY else "غير مفعّل — أضف DEEPSEEK_API_KEY في Railway Variables"}.\n'
+            'تأكد أن الملف غير تالف وأنه يحتوي على نص أو صور واضحة. '
+            'لو PDF مصوّرًا، النسخة الجديدة تستخدم OCR عند تثبيت مكونات Docker المطلوبة.'
+        )
+        return
     context.user_data['pending_vocab_words']=unique; context.user_data['pending_import_filename']=filename
     lines=[f'📄 الملف: {html.escape(filename)}',f'استخرجت {len(unique)} مدخلًا. معاينة أول 10:']
     for i,item in enumerate(unique[:10],1): lines.append(f"\n{i}) {html.escape(item['word'])}\nالمعنى: {html.escape(item['meaning'])}\nالمثال: {html.escape(item['example'])}\nالترجمة: {html.escape(item['translation'])}")

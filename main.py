@@ -67,7 +67,7 @@ def get_favorite_words(uid):
 
 async def call_deepseek(messages):
     if not DEEPSEEK_API_KEY: raise RuntimeError('DEEPSEEK_API_KEY غير مضبوط في Railway Variables')
-    payload=json.dumps({'model':DEEPSEEK_MODEL,'messages':messages,'temperature':0.2,'max_tokens':900}).encode()
+    payload=json.dumps({'model':DEEPSEEK_MODEL,'messages':messages,'temperature':0.1,'max_tokens':4000}).encode()
     req=urllib.request.Request(DEEPSEEK_BASE_URL,data=payload,headers={'Authorization':f'Bearer {DEEPSEEK_API_KEY}','Content-Type':'application/json'},method='POST')
     def request():
         with urllib.request.urlopen(req,timeout=45) as response: return json.loads(response.read().decode())
@@ -185,129 +185,163 @@ async def ask_ai_menu(update:Update,context:ContextTypes.DEFAULT_TYPE):
     context.user_data['awaiting_ai_question']=True; await update.effective_message.reply_text('اكتب الكلمة الموجودة في مكتبتك وسؤالك عنها في رسالة واحدة.')
 async def ai_command(update:Update,context:ContextTypes.DEFAULT_TYPE): await ask_ai_menu(update,context)
 
-# File import helpers: normalize headers, detect flexible columns, then DeepSeek fallback.
+# Universal file importer: extract raw text first, then use AI to understand any layout.
 def clean_cell(v):
     if v is None: return ''
     return re.sub(r'\s+',' ',str(v)).strip()
-def normalize_header(value):
-    value=clean_cell(value).casefold(); value=re.sub(r'[ًٌٍَُِّْـ]','',value)
-    value=value.replace('أ','ا').replace('إ','ا').replace('آ','ا').replace('ة','ه').replace('ى','ي')
-    value=re.sub(r'[+＋]',' ',value)
-    return re.sub(r'[^a-z0-9\u0600-\u06ff]+',' ',value).strip()
-ALIASES={
- 'word':('word','german','deutsch','الكلمه','الكلمه الالمانيه','الالماني','الفعل','الفعل الالماني','الفعل حرف الجر','الفعل مع حرف الجر','الفعل حرف جر','verb','ausdruck','wort'),
- 'meaning':('meaning','arabic','المعنى','معنى','معنى الكلمه','الترجمه العربيه','بالعربي','erklarung','bedeutung'),
- 'example':('example','sentence','beispiel','مثال','مثال سريع','الجمله','مثال بالالماني','المثال الالماني','satz'),
- 'translation':('translation','ترجمه المثال','ترجمه الجمله','ترجمه','المعنى العربي للمثال','ترجمة المثال','satzubersetzung')}
-def _find_columns(header):
-    normalized=[normalize_header(x) for x in header]; found={}
-    for key,names in ALIASES.items():
-        aliases=[normalize_header(x) for x in names]
-        for i,cell in enumerate(normalized):
-            if cell and any(cell==a or (len(a)>=4 and a in cell) for a in aliases): found[key]=i; break
-    return found
-def _split_row(row):
-    vals=[clean_cell(x) for x in row]
-    if len(vals)==1:
-        parts=re.split(r'\s*[|;\t]\s*',vals[0])
-        if len(parts)>1: vals=[clean_cell(x) for x in parts]
-    return vals
-def _rows_to_items(rows):
-    rows=[_split_row(r) for r in rows if r and any(clean_cell(x) for x in r)]
-    if not rows: return []
-    header_index,columns=None,{}
-    for i,row in enumerate(rows[:5]):
-        candidate=_find_columns(row)
-        if 'word' in candidate and 'meaning' in candidate: header_index,columns=i,candidate; break
-    output=[]
-    if header_index is not None:
-        for row in rows[header_index+1:]:
-            def get(key):
-                idx=columns.get(key); return clean_cell(row[idx]) if idx is not None and idx<len(row) else ''
-            word,meaning=get('word'),get('meaning'); example,translation=get('example'),get('translation')
-            if word and meaning: output.append({'word':word,'meaning':meaning,'example':example or '—','translation':translation or 'غير متوفرة في الملف'})
-        return output
-    for row in rows:
-        if len(row)<2: continue
-        normalized=[normalize_header(x) for x in row]
-        if any(x in ('word','german','deutsch','الكلمه','المعنى','معني') for x in normalized): continue
-        if len(row)>=4: word,meaning,example,translation=row[:4]
-        elif len(row)==3: word,meaning,example=row; translation=''
-        else: word,meaning=row[:2]; example=translation=''
-        if word and meaning: output.append({'word':word,'meaning':meaning,'example':example or '—','translation':translation or 'غير متوفرة في الملف'})
-    return output
-def _read_file_as_rows(path,ext):
-    ext=ext.lower()
-    if ext=='.xlsx':
+
+def _read_file_as_text(path, ext):
+    ext=ext.lower(); p=Path(path)
+    if ext == '.txt':
+        return p.read_text(encoding='utf-8-sig', errors='replace')
+    if ext == '.csv':
+        raw=p.read_text(encoding='utf-8-sig', errors='replace')
+        try: rows=list(csv.reader(raw.splitlines(), csv.Sniffer().sniff(raw[:8000], delimiters=',;\t|')))
+        except csv.Error: rows=list(csv.reader(raw.splitlines()))
+        return '\n'.join(' | '.join(clean_cell(x) for x in row) for row in rows)
+    if ext == '.xlsx':
         from openpyxl import load_workbook
-        wb=load_workbook(path,read_only=True,data_only=True)
+        wb=load_workbook(path, read_only=True, data_only=True)
         try:
-            rows=[]
-            for ws in wb.worksheets: rows.extend(list(ws.iter_rows(values_only=True)))
-            return rows
+            chunks=[]
+            for ws in wb.worksheets:
+                chunks.append(f'\n[ورقة: {ws.title}]')
+                for row in ws.iter_rows(values_only=True):
+                    vals=[clean_cell(x) for x in row]
+                    if any(vals): chunks.append(' | '.join(vals))
+            return '\n'.join(chunks)
         finally: wb.close()
-    if ext=='.csv':
-        raw=Path(path).read_text(encoding='utf-8-sig',errors='replace')
-        try: dialect=csv.Sniffer().sniff(raw[:8000],delimiters=',;\t|')
-        except csv.Error: dialect=csv.excel
-        return list(csv.reader(raw.splitlines(),dialect))
-    if ext=='.txt':
-        return [re.split(r'\s*[|;\t]\s*',line.strip()) for line in Path(path).read_text(encoding='utf-8-sig',errors='replace').splitlines() if line.strip() and not line.strip().startswith('#')]
-    if ext=='.pdf':
-        import fitz
-        doc=fitz.open(path)
-        try: text='\n'.join(page.get_text('text') for page in doc)
-        finally: doc.close()
-        rows=[]
-        for line in text.splitlines():
-            line=line.strip()
-            if not line: continue
-            parts=re.split(r'\s*[|;\t]\s*',line) if re.search(r'[|;\t]',line) else re.split(r'\s{2,}',line)
-            if len(parts)>=2: rows.append(parts)
-        return rows
-    if ext=='.docx':
+    if ext == '.docx':
         from docx import Document
-        doc=Document(path); rows=[]
-        for table in doc.tables:
-            for row in table.rows: rows.append([cell.text for cell in row.cells])
-        if not rows: rows=[[line] for line in '\n'.join(p.text for p in doc.paragraphs).splitlines() if line.strip()]
-        return rows
-    if ext=='.json':
-        data=json.loads(Path(path).read_text(encoding='utf-8-sig',errors='replace'))
-        if isinstance(data,dict): data=data.get('words',data.get('data',[data]))
-        if isinstance(data,list) and data and isinstance(data[0],dict):
-            keys=list(dict.fromkeys(k for obj in data if isinstance(obj,dict) for k in obj.keys()))
-            return [keys]+[[obj.get(k,'') for k in keys] for obj in data if isinstance(obj,dict)]
-        return data if isinstance(data,list) else []
+        doc=Document(path); chunks=[]
+        chunks.extend(x.text for x in doc.paragraphs if x.text.strip())
+        for ti, table in enumerate(doc.tables, 1):
+            chunks.append(f'\n[جدول {ti}]')
+            for row in table.rows:
+                vals=[clean_cell(c.text) for c in row.cells]
+                if any(vals): chunks.append(' | '.join(vals))
+        return '\n'.join(chunks)
+    if ext == '.pdf':
+        import fitz
+        doc=fitz.open(path); pages=[]
+        try:
+            for page in doc:
+                txt=page.get_text('text').strip()
+                # OCR only when the page has little/no selectable text.
+                if len(re.sub(r'\s+','',txt)) < 35 or (page.get_images(full=True) and len(txt) < 600):
+                    try:
+                        import pytesseract
+                        from PIL import Image
+                        import io
+                        pix=page.get_pixmap(matrix=fitz.Matrix(2,2), alpha=False)
+                        img=Image.open(io.BytesIO(pix.tobytes('png')))
+                        ocr=pytesseract.image_to_string(img, lang='deu+ara+eng')
+                        if len(ocr.strip()) > len(txt): txt=ocr
+                    except Exception as exc:
+                        log.warning('PDF OCR unavailable/failed: %s', exc)
+                pages.append(txt)
+        finally: doc.close()
+        return '\n'.join(pages)
     if ext in ('.html','.htm'):
         from bs4 import BeautifulSoup
-        soup=BeautifulSoup(Path(path).read_text(encoding='utf-8',errors='replace'),'html.parser')
-        return [[cell.get_text(' ',strip=True) for cell in tr.find_all(['th','td'])] for tr in soup.find_all('tr')]
+        soup=BeautifulSoup(p.read_text(encoding='utf-8', errors='replace'),'html.parser')
+        for tag in soup(['script','style','noscript']): tag.decompose()
+        return soup.get_text('\n', strip=True)
+    if ext == '.json':
+        data=json.loads(p.read_text(encoding='utf-8-sig', errors='replace'))
+        return json.dumps(data, ensure_ascii=False, indent=2)
     raise ValueError('صيغة غير مدعومة. الصيغ: PDF وXLSX وCSV وTXT وDOCX وJSON وHTML')
-def extract_upload_words(path,ext): return _rows_to_items(_read_file_as_rows(path,ext))
-async def extract_upload_words_smart(path,ext):
-    items=extract_upload_words(path,ext)
-    if items: return items
-    rows=_read_file_as_rows(path,ext); raw='\n'.join(' | '.join(clean_cell(x) for x in row) for row in rows)[:24000]
-    if not raw.strip(): return []
-    if not DEEPSEEK_API_KEY: raise RuntimeError('لم أستطع تحديد الأعمدة تلقائيًا. أضف DEEPSEEK_API_KEY لتفعيل تنظيم الملفات غير القياسية.')
-    prompt=('حوّل محتوى الملف التالي إلى JSON فقط، على هيئة مصفوفة من كائنات. كل كائن يحتوي word وmeaning وexample وtranslation. '
-      'word هو الكلمة/الفعل الألماني، meaning معناها العربي، example المثال الألماني، translation ترجمة المثال بالعربية. '
-      'استنتج الأعمدة من أسماء مثل: الفعل + حرف الجر، المعنى، مثال سريع. إذا لم توجد ترجمة اتركها فارغة. '
-      'لا تخترع بيانات، وتجاهل العناوين وأرقام الصفحات. أعد JSON صالحًا فقط.\n\n'+raw)
-    answer=await call_deepseek([{'role':'system','content':'أنت أداة لاستخراج وتنظيم بيانات الجداول. لا تضف أي بيانات غير موجودة.'},{'role':'user','content':prompt}])
-    answer=re.sub(r'^```(?:json)?\s*|\s*```$','',answer.strip(),flags=re.I); data=json.loads(answer)
-    if isinstance(data,dict): data=data.get('words',data.get('data',[]))
-    result=[]
-    for obj in data if isinstance(data,list) else []:
+
+def _json_from_ai(answer):
+    answer=re.sub(r'^```(?:json)?\s*|\s*```$', '', answer.strip(), flags=re.I)
+    try: return json.loads(answer)
+    except json.JSONDecodeError:
+        match=re.search(r'\[\s*\{.*\}\s*\]', answer, flags=re.S)
+        if match: return json.loads(match.group(0))
+        match=re.search(r'\{.*\}', answer, flags=re.S)
+        if match: return json.loads(match.group(0))
+        raise
+
+def _normalize_ai_items(data):
+    if isinstance(data, dict): data=data.get('words', data.get('items', data.get('data', [])))
+    out=[]
+    if not isinstance(data, list): return out
+    for obj in data:
+        if isinstance(obj, (list,tuple)) and len(obj)>=2:
+            obj={'word':obj[0], 'meaning':obj[1], 'example':obj[2] if len(obj)>2 else '', 'translation':obj[3] if len(obj)>3 else ''}
         if not isinstance(obj,dict): continue
-        word,meaning=clean_cell(obj.get('word')),clean_cell(obj.get('meaning'))
-        if word and meaning: result.append({'word':word,'meaning':meaning,'example':clean_cell(obj.get('example')) or '—','translation':clean_cell(obj.get('translation')) or 'غير متوفرة في الملف'})
-    return result
+        low={normalize_key(k):v for k,v in obj.items()}
+        word=clean_cell(low.get('word', low.get('german', low.get('deutsch', low.get('الكلمه','')))))
+        meaning=clean_cell(low.get('meaning', low.get('arabic', low.get('bedeutung', low.get('المعنى','')))))
+        example=clean_cell(low.get('example', low.get('beispiel', low.get('المثال',''))))
+        translation=clean_cell(low.get('translation', low.get('ترجمه المثال','')))
+        # A vocabulary item must contain a German expression and a meaning.
+        if word and meaning and re.search(r'[A-Za-zÄÖÜäöüß]', word):
+            out.append({'word':word.strip(' \t-–:;'), 'meaning':meaning, 'example':example or '—', 'translation':translation or 'غير متوفرة في الملف'})
+    return out
+
+def normalize_key(value):
+    value=str(value).casefold().strip()
+    value=value.replace('ä','ae').replace('ö','oe').replace('ü','ue').replace('ß','ss')
+    value=re.sub(r'[ًٌٍَُِّْـ]','',value)
+    value=value.replace('أ','ا').replace('إ','ا').replace('آ','ا').replace('ة','ه').replace('ى','ي')
+    return re.sub(r'[^a-z0-9\u0600-\u06ff]+','',value)
+
+def _simple_line_extract(raw):
+    """Fallback for common free-form lines such as Haus - منزل or Haus: منزل."""
+    out=[]
+    for line in raw.splitlines():
+        line=clean_cell(line)
+        if not line or len(line)>500: continue
+        parts=re.split(r'\s*(?:\||\t|;|\s+[—–-]\s+|\s*:\s*)\s*',line, maxsplit=3)
+        if len(parts)<2: continue
+        de=next((x for x in parts if re.search(r'[A-Za-zÄÖÜäöüß]',x)), '')
+        ar=next((x for x in parts if re.search(r'[\u0600-\u06ff]',x)), '')
+        if de and ar and len(de)<=100 and len(ar)<=180:
+            out.append({'word':de,'meaning':ar,'example':'—','translation':'غير متوفرة في الملف'})
+    return out
+
+async def extract_upload_words_smart(path, ext):
+    raw=_read_file_as_text(path,ext)
+    if not raw or not raw.strip(): return []
+    # Ask AI even if a table parser could guess columns: source layouts vary widely.
+    ai_items=[]
+    if DEEPSEEK_API_KEY:
+        chunks=[raw[i:i+10000] for i in range(0,len(raw),10000)]
+        for chunk_no, chunk in enumerate(chunks,1):
+            prompt=(
+              'استخرج كل مفردات اللغة الألمانية الموجودة فعلًا في المحتوى، مهما كان التنسيق: '
+              'جدول، أعمدة بلا عناوين، قوائم، سطور، فقرات، نص مختلط أو بيانات JSON. '
+              'اربط كل كلمة/عبارة ألمانية بالمعنى العربي المقابل لها اعتمادًا على السياق. '
+              'إذا لم يوجد معنى عربي صريح لكن معنى الكلمة واضح، ترجمها للعربية ترجمة صحيحة. '
+              'استخرج الأمثلة الألمانية وترجمتها إن وُجدت، ولا تشترط وجود عناوين أعمدة. '
+              'تجاهل أرقام الصفحات والعناوين العامة والترويسات. لا تعتبر الكلمات الإنجليزية أو العربية كلمات ألمانية. '
+              'لا تنشئ مفردات لا وجود لها في المصدر. أعد JSON صالحًا فقط بهذا الشكل: '
+              '[{"word":"...","meaning":"...","example":"...","translation":"..."}]. '
+              'إذا لم توجد أمثلة، اترك example وtranslation فارغين.\n\n'
+              f'الجزء {chunk_no}/{len(chunks)} من الملف:\n{chunk}'
+            )
+            try:
+                answer=await call_deepseek([
+                  {'role':'system','content':'أنت محرك استخراج مفردات ألمانية من مستندات غير منظمة. الدقة أهم من التخمين. أخرج JSON فقط.'},
+                  {'role':'user','content':prompt}
+                ])
+                ai_items.extend(_normalize_ai_items(_json_from_ai(answer)))
+            except Exception as exc:
+                log.exception('AI extraction failed for chunk %s: %s',chunk_no,exc)
+                # Continue other chunks; use local extraction if AI is unavailable.
+    # Local fallback ensures basic two-column/free-text files still work without API.
+    if not ai_items: ai_items=_simple_line_extract(raw)
+    unique=[]; seen=set()
+    for item in ai_items:
+        key=re.sub(r'\W+','',item['word'].casefold())
+        if key and key not in seen:
+            seen.add(key); unique.append(item)
+    return unique
 
 async def upload_prompt(update:Update,context:ContextTypes.DEFAULT_TYPE):
     context.user_data['awaiting_vocab_file']=True
-    await update.effective_message.reply_text('📂 ابعت ملف الكلمات الآن كمستند. الصيغ المدعومة: PDF وXLSX وCSV وTXT وDOCX وJSON وHTML. سيحاول البوت اكتشاف الأعمدة تلقائيًا.')
+    await update.effective_message.reply_text('📂 ابعت ملف الكلمات الآن كمستند. الصيغ: PDF وXLSX وCSV وTXT وDOCX وJSON وHTML. هحاول أستخرج الكلمات والمعاني مهما كان ترتيبها أو شكلها باستخدام AI، مع OCR لملفات PDF المصورة.')
 async def file_upload(update:Update,context:ContextTypes.DEFAULT_TYPE):
     doc=update.message.document
     if not doc: return
@@ -326,7 +360,7 @@ async def file_upload(update:Update,context:ContextTypes.DEFAULT_TYPE):
     for item in items:
         key=item['word'].casefold()
         if key not in seen: seen.add(key); unique.append(item)
-    if not unique: await update.message.reply_text('لم أجد كلمات قابلة للاستيراد. تأكد أن الملف يحتوي على كلمات ومعاني، وأن PDF نصي وليس صورًا ممسوحة.'); return
+    if not unique: await update.message.reply_text('لم أستطع تحديد كلمات ألمانية ومعانيها. تأكد من وجود نص واضح داخل الملف، أو أضف DEEPSEEK_API_KEY في Railway. إذا كان PDF مصورًا فتأكد من تثبيت OCR في Dockerfile.'); return
     context.user_data['pending_vocab_words']=unique; context.user_data['pending_import_filename']=filename
     lines=[f'📄 الملف: {html.escape(filename)}',f'استخرجت {len(unique)} مدخلًا. معاينة أول 10:']
     for i,item in enumerate(unique[:10],1): lines.append(f"\n{i}) {html.escape(item['word'])}\nالمعنى: {html.escape(item['meaning'])}\nالمثال: {html.escape(item['example'])}\nالترجمة: {html.escape(item['translation'])}")

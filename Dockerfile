@@ -6,4 +6,4 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 COPY pdf_vocab_horof_jar.json .
-CMD ["python", "main.py"]
+CMD ["sh", "-c", "python -u -X faulthandler main.py; echo BOT_EXIT_CODE=$?; sleep 300"]

@@ -276,20 +276,50 @@ async def ask_ai_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def ask_ai_command(update: Update, context: ContextTypes.DEFAULT_TYPE): await ask_ai_menu(update, context)
 
 # File import helpers: PDF, XLSX, CSV and TXT.
-def clean_cell(v): return re.sub(r'\s+', ' ', str(v or '')).strip()
+def clean_cell(v):
+    if v is None: return ''
+    return re.sub(r'\s+', ' ', str(v)).strip()
+
+def normalize_header(value):
+    value = clean_cell(value).casefold()
+    value = re.sub(r'[ًٌٍَُِّْـ]', '', value)
+    value = value.replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا').replace('ة', 'ه')
+    return re.sub(r'[ _\-]+', ' ', value).strip()
+
 def row_to_item(row):
-    vals = [clean_cell(x) for x in row]; vals += [''] * (4-len(vals))
+    vals = [clean_cell(x) for x in row]
+    vals += [''] * max(0, 4-len(vals))
     if not vals[0] or not vals[1]: return None
+    # Ignore a repeated header accidentally appearing among the data.
+    if normalize_header(vals[0]) in ('الكلمه', 'word', 'german', 'deutsch'): return None
     return {'word': vals[0], 'meaning': vals[1], 'example': vals[2] or '—', 'translation': vals[3] or 'غير متوفرة في الملف'}
+
 def extract_rows(rows):
     rows = [list(r) for r in rows if r and any(clean_cell(x) for x in r)]
+    # Some TXT/PDF exports place all four columns in one cell.
+    expanded = []
+    for row in rows:
+        if len(row) == 1 and any(sep in clean_cell(row[0]) for sep in ('|', '\t', ';')):
+            row = re.split(r'\s*[|;\t]\s*', clean_cell(row[0]))
+        expanded.append(row)
+    rows = expanded
     if not rows: return []
-    aliases = {'word':['word','german','deutsch','الكلمة','الألماني','الالماني','الفعل'], 'meaning':['meaning','arabic','المعنى','معنى','بالعربي'], 'example':['example','sentence','beispiel','مثال','الجملة'], 'translation':['translation','ترجمة المثال','ترجمة الجملة']}
-    header = [clean_cell(x).casefold() for x in rows[0]]; indices = {}
+
+    aliases = {
+        'word': ('word','german','deutsch','الكلمه','الالماني','الماني','الكلمه الالمانيه','الفعل'),
+        'meaning': ('meaning','arabic','المعنى','معنى','بالعربي','الترجمه العربيه','معنى الكلمه'),
+        'example': ('example','sentence','beispiel','مثال','الجمله','مثال بالالماني','المثال الالماني'),
+        'translation': ('translation','ترجمه المثال','ترجمه الجمله','ترجمه','المعنى العربي للمثال')
+    }
+    header = [normalize_header(x) for x in rows[0]]
+    indices = {}
     for key, names in aliases.items():
         for i, cell in enumerate(header):
-            if any(n in cell for n in names): indices[key] = i; break
-    out=[]
+            if any(normalize_header(name) == cell or normalize_header(name) in cell for name in names):
+                indices[key] = i
+                break
+    # A row is a header when it identifies the German word and its meaning.
+    out = []
     if 'word' in indices and 'meaning' in indices:
         for row in rows[1:]:
             vals = [row[indices[k]] if indices.get(k, 999) < len(row) else '' for k in ('word','meaning','example','translation')]
@@ -297,6 +327,10 @@ def extract_rows(rows):
             if item: out.append(item)
     else:
         for row in rows:
+            # Ignore header-like rows even if the column names are slightly different.
+            normalized = [normalize_header(x) for x in row]
+            if any(x in ('الكلمه','word','german','deutsch') for x in normalized):
+                continue
             item = row_to_item(row)
             if item: out.append(item)
     return out
@@ -323,12 +357,17 @@ def extract_upload_words(path, ext):
         import fitz
         doc=fitz.open(path); text='\n'.join(page.get_text('text') for page in doc); doc.close()
         out=[]
-        # PDF import expects each entry to occupy a line with fields separated by | or tabs.
+        # Read rows separated by pipes/tabs/semicolons, or aligned PDF columns.
+        pdf_rows=[]
         for line in text.splitlines():
-            parts=re.split(r'\s*[|;\t]\s*', line.strip())
-            item=row_to_item(parts)
-            if item: out.append(item)
-        return out
+            line=line.strip()
+            if not line: continue
+            if re.search(r'[|;\t]', line):
+                parts=re.split(r'\s*[|;\t]\s*', line)
+            else:
+                parts=re.split(r'\s{2,}', line)
+            if len(parts) >= 2: pdf_rows.append(parts)
+        return extract_rows(pdf_rows)
     raise ValueError('Unsupported file type')
 
 async def upload_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):

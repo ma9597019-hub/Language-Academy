@@ -9,7 +9,7 @@ from telegram.ext import (Application, CommandHandler, MessageHandler, Conversat
 import fitz
 import re
 import unicodedata
-import subprocess
+import subprocess, csv, json
 
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 DB_PATH = os.getenv('DB_PATH', 'data/bot.db')
@@ -271,35 +271,145 @@ def extract_pdf_words(path):
             seen.add(key); unique.append(item)
     return unique
 
-async def pdf_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def _clean_cell(value):
+    return re.sub(r'\s+', ' ', str(value or '')).strip()
+
+
+def _row_to_item(row):
+    """Accept rows in the order: German word, Arabic meaning, German example, Arabic translation."""
+    vals = [_clean_cell(x) for x in row]
+    vals += [''] * (4 - len(vals))
+    if not vals[0] or not vals[1]:
+        return None
+    return {
+        'word': vals[0],
+        'meaning': vals[1],
+        'example': vals[2] or '—',
+        'translation': vals[3] or 'غير متوفرة في الملف — أضفها يدويًا',
+    }
+
+
+def _header_indices(header):
+    aliases = {
+        'word': ['word', 'german', 'deutsch', 'الكلمة', 'الفعل', 'الالماني', 'الألماني'],
+        'meaning': ['meaning', 'arabic', 'معنى', 'المعنى', 'الترجمة', 'بالعربي'],
+        'example': ['example', 'sentence', 'beispiel', 'مثال', 'الجملة'],
+        'translation': ['translation', 'example translation', 'ترجمة المثال', 'ترجمة الجملة', 'ترجمة'],
+    }
+    normalized = [_clean_cell(x).casefold() for x in header]
+    found = {}
+    for key, names in aliases.items():
+        for i, cell in enumerate(normalized):
+            if any(name in cell for name in names):
+                found[key] = i
+                break
+    return found if 'word' in found and 'meaning' in found else None
+
+
+def extract_tabular_rows(rows):
+    rows = [list(r) for r in rows if r and any(_clean_cell(x) for x in r)]
+    if not rows:
+        return []
+    indices = _header_indices(rows[0])
+    if indices:
+        data = rows[1:]
+        out = []
+        for row in data:
+            ordered = [row[indices[k]] if indices.get(k, 999) < len(row) else ''
+                       for k in ('word', 'meaning', 'example', 'translation')]
+            item = _row_to_item(ordered)
+            if item: out.append(item)
+        return out
+    return [item for row in rows if (item := _row_to_item(row))]
+
+
+def extract_text_words(path):
+    content = Path(path).read_text(encoding='utf-8-sig', errors='replace')
+    rows = []
+    for line in content.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = re.split(r'\s*[|;\t]\s*', line)
+        if len(parts) == 1:
+            parts = [x.strip() for x in line.split(',')]
+        rows.append(parts)
+    return extract_tabular_rows(rows)
+
+
+def extract_csv_words(path):
+    with open(path, 'r', encoding='utf-8-sig', newline='') as f:
+        sample = f.read(4096); f.seek(0)
+        try: dialect = csv.Sniffer().sniff(sample, delimiters=',;\t|')
+        except csv.Error: dialect = csv.excel
+        rows = list(csv.reader(f, dialect))
+    return extract_tabular_rows(rows)
+
+
+def extract_xlsx_words(path):
+    from openpyxl import load_workbook
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        return extract_tabular_rows(list(ws.iter_rows(values_only=True)))
+    finally:
+        wb.close()
+
+
+def extract_upload_words(path, ext):
+    if ext == '.pdf': return extract_pdf_words(path)
+    if ext == '.csv': return extract_csv_words(path)
+    if ext == '.xlsx': return extract_xlsx_words(path)
+    if ext == '.txt': return extract_text_words(path)
+    raise ValueError('Unsupported file type')
+
+
+async def file_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
-    if not doc or not (doc.mime_type == 'application/pdf' or (doc.file_name or '').lower().endswith('.pdf')):
+    if not doc:
+        return
+    filename = (doc.file_name or '').strip()
+    ext = Path(filename).suffix.lower()
+    supported = {'.pdf', '.csv', '.xlsx', '.txt'}
+    if ext not in supported:
+        await update.message.reply_text('صيغة الملف غير مدعومة. أرسل PDF أو Excel (XLSX) أو CSV أو TXT.')
         return
     if doc.file_size and doc.file_size > 15 * 1024 * 1024:
         await update.message.reply_text('حجم الملف كبير. الحد الأقصى 15 ميجابايت.')
         return
     tg_file = await context.bot.get_file(doc.file_id)
-    fd, path = tempfile.mkstemp(suffix='.pdf'); os.close(fd)
+    fd, path = tempfile.mkstemp(suffix=ext); os.close(fd)
     try:
         await tg_file.download_to_drive(path)
-        items = extract_pdf_words(path)
+        items = extract_upload_words(path, ext)
     except Exception:
-        log.exception('PDF extraction failed')
-        await update.message.reply_text('لم أستطع قراءة الملف. تأكد أنه PDF قابل لاستخراج النص، وليس صورًا فقط.')
+        log.exception('Vocabulary file extraction failed')
+        await update.message.reply_text('لم أستطع قراءة الملف. راجع تنسيقه وأعمدة البيانات ثم أعد إرساله.')
         return
     finally:
         if os.path.exists(path): os.remove(path)
     if not items:
-        await update.message.reply_text('لم أجد أفعالًا وأمثلة قابلة للاستخراج في الملف. جرّب PDF نصيًا أو نسخة أوضح.')
+        await update.message.reply_text(
+            'لم أجد كلمات قابلة للاستيراد. في Excel/CSV استخدم الأعمدة بهذا الترتيب: '
+            'الكلمة الألمانية | المعنى العربي | المثال الألماني | ترجمة المثال. '
+            'وفي TXT افصل كل حقل بعلامة |.'
+        )
         return
-    context.user_data['pending_pdf_words'] = items
-    preview = items[:8]
-    lines=[f'📄 استخرجت {len(items)} مدخلًا من الملف. هذه معاينة:']
+    # Remove duplicates within the uploaded file before previewing.
+    unique, seen = [], set()
+    for item in items:
+        key = item['word'].casefold()
+        if key not in seen:
+            seen.add(key); unique.append(item)
+    context.user_data['pending_pdf_words'] = unique
+    context.user_data['pending_import_filename'] = filename
+    preview = unique[:10]
+    lines=[f'📄 الملف: {html.escape(filename)}', f'استخرجت {len(unique)} كلمة/تركيب. هذه معاينة:']
     for n, item in enumerate(preview, 1):
-        lines.append(f"\\n{n}) {item['word']}\\nالمعنى: {item['meaning']}\\nالمثال: {item['example']}")
-    if len(items)>8: lines.append(f"\\n... و{len(items)-8} مدخلًا آخر.")
-    lines.append('\\nتنبيه: ترجمة المثال غير موجودة في بعض ملفات PDF؛ يمكنك استكمالها بعد الاستيراد.')
-    await update.message.reply_text('\\n'.join(lines) + '\\n\\nاكتب /import_confirm للحفظ أو /import_cancel للإلغاء.')
+        lines.append(f"\n{n}) {html.escape(item['word'])}\nالمعنى: {html.escape(item['meaning'])}\nالمثال: {html.escape(item['example'])}\nالترجمة: {html.escape(item['translation'])}")
+    if len(unique)>10: lines.append(f"\n... و{len(unique)-10} مدخلًا آخر.")
+    lines.append('\nراجع البيانات ثم اكتب /import_confirm للحفظ أو /import_cancel للإلغاء.')
+    await update.message.reply_text('\n'.join(lines), parse_mode='HTML')
 
 async def import_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     items=context.user_data.get('pending_pdf_words')
@@ -316,11 +426,13 @@ async def import_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         add_word(uid, item['word'], item['meaning'], item['example'], item['translation'])
         existing.add(item['word'].casefold())
         saved+=1
+    filename = context.user_data.pop('pending_import_filename', 'الملف')
     context.user_data.pop('pending_pdf_words', None)
-    await update.message.reply_text(f'✅ تم استيراد {saved} كلمة/تركيب من الملف بالكامل.\n⏭️ تم تخطي {skipped} مدخلًا مكررًا.\nيمكنك ضبط الإرسال مثلًا بالأمر /interval 1')
+    await update.message.reply_text(f'✅ تم حفظ {saved} كلمة/تركيب من {filename} في قاعدة البيانات.\n⏭️ تم تخطي {skipped} مدخلًا مكررًا.\nستظل الكلمات محفوظة بعد إعادة تشغيل البوت، ويمكنك ضبط الإرسال بالأمر /interval 1.')
 
 async def import_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop('pending_pdf_words', None)
+    context.user_data.pop('pending_import_filename', None)
     await update.message.reply_text('تم إلغاء الاستيراد.')
 
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -381,7 +493,7 @@ def main():
     app.add_handler(CommandHandler('stats', stats))
     app.add_handler(CommandHandler('import_confirm', import_confirm))
     app.add_handler(CommandHandler('import_cancel', import_cancel))
-    app.add_handler(MessageHandler(filters.Document.PDF, pdf_upload))
+    app.add_handler(MessageHandler(filters.Document.ALL, file_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
     app.run_polling(drop_pending_updates=True)
 

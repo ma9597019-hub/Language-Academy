@@ -5,17 +5,21 @@ from pathlib import Path
 import edge_tts
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import (Application, CommandHandler, MessageHandler, ConversationHandler,
-                          ContextTypes, filters)
+                          ContextTypes, filters, CallbackQueryHandler)
 import fitz
 import re
 import unicodedata
-import subprocess, csv, json
+import subprocess, csv, json, urllib.request
+from telegram import InlineKeyboardMarkup, InlineKeyboardButton
 
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 DB_PATH = os.getenv('DB_PATH', 'data/bot.db')
 VOICE = os.getenv('TTS_VOICE', 'de-DE-KatjaNeural')
 LANGUAGE = os.getenv('LEARNING_LANGUAGE', 'الألمانية 🇩🇪')
 DEFAULT_INTERVAL = int(os.getenv('DEFAULT_INTERVAL_MINUTES', '15'))
+DEEPSEEK_API_KEY = os.getenv('DEEPSEEK_API_KEY', '').strip()
+DEEPSEEK_MODEL = os.getenv('DEEPSEEK_MODEL', 'deepseek-chat').strip()
+DEEPSEEK_BASE_URL = os.getenv('DEEPSEEK_BASE_URL', 'https://api.deepseek.com/chat/completions').strip()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger(__name__)
 
@@ -24,6 +28,7 @@ MENU = ReplyKeyboardMarkup([
     [KeyboardButton('➕ إضافة كلمة'), KeyboardButton('📚 كلماتي')],
     [KeyboardButton('▶️ أرسل كلمة الآن'), KeyboardButton('⏸ إيقاف'), KeyboardButton('▶️ استكمال')],
     [KeyboardButton('⏱ تغيير المدة'), KeyboardButton('📊 إحصائياتي')],
+    [KeyboardButton('🤖 اسأل المدرس AI'), KeyboardButton('⭐ كلماتي المحفوظة')],
 ], resize_keyboard=True)
 
 
@@ -43,6 +48,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             word TEXT NOT NULL, meaning TEXT NOT NULL, example TEXT NOT NULL,
             translation TEXT NOT NULL, created_at TEXT NOT NULL)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS favorites (user_id INTEGER NOT NULL, word_id INTEGER NOT NULL, PRIMARY KEY(user_id, word_id))''')
 
 
 def ensure_user(uid):
@@ -84,24 +90,177 @@ async def make_audio(text, path):
     await communicate.save(path)
 
 
+def word_keyboard(item_id):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔊 نطق الكلمة", callback_data=f"audio:w:{item_id}"),
+         InlineKeyboardButton("🔊 نطق المثال", callback_data=f"audio:e:{item_id}")],
+        [InlineKeyboardButton("🤖 شرح AI", callback_data=f"ai:{item_id}"),
+         InlineKeyboardButton("🧠 اختبر نفسك", callback_data=f"quiz:{item_id}")],
+        [InlineKeyboardButton("⭐ حفظ للمراجعة", callback_data=f"save:{item_id}"),
+         InlineKeyboardButton("➡️ الكلمة التالية", callback_data="next")],
+    ])
+
+
+def grammar_from_word(word):
+    low = word.casefold()
+    if 'akk' in low:
+        return 'Akkusativ'
+    if 'dat' in low:
+        return 'Dativ'
+    return 'غير محدد في بيانات الكلمة'
+
+
 async def send_word(bot, chat_id, item):
-    caption = (f"🇩🇪 <b>{html.escape(item['word'])}</b>\n"
-               f"🇪🇬 المعنى: {html.escape(item['meaning'])}\n\n"
-               f"📝 <b>مثال:</b>\n{html.escape(item['example'])}\n"
-               f"🇪🇬 الترجمة: {html.escape(item['translation'])}")
-    await bot.send_message(chat_id=chat_id, text=caption, parse_mode='HTML')
-    for label, text in [('🔊 نطق الكلمة', item['word']), ('🔊 نطق المثال', item['example'])]:
-        path = None
-        try:
-            fd, path = tempfile.mkstemp(suffix='.mp3'); os.close(fd)
-            await make_audio(text, path)
-            with open(path, 'rb') as audio:
-                await bot.send_audio(chat_id=chat_id, audio=audio, title=label, performer='Language Academy')
-        except Exception:
-            log.exception('TTS failed for %s', label)
-            await bot.send_message(chat_id=chat_id, text=f'تعذر إنشاء {label}. تأكد من اتصال السيرفر بخدمة النطق.')
-        finally:
-            if path and os.path.exists(path): os.remove(path)
+    caption = (
+        f"🇩🇪 <b>DEUTSCH LERNEN</b>\n━━━━━━━━━━━━━━\n"
+        f"📚 <b>{html.escape(item['word'])}</b>\n"
+        f"🇪🇬 <b>المعنى:</b> {html.escape(item['meaning'])}\n\n"
+        f"📝 <b>Beispiel | مثال</b>\n{html.escape(item['example'])}\n"
+        f"🇪🇬 <b>الترجمة:</b> {html.escape(item['translation'])}\n\n"
+        f"📌 <b>Grammatik | القاعدة:</b> {html.escape(grammar_from_word(item['word']))}"
+    )
+    await bot.send_message(chat_id=chat_id, text=caption, parse_mode='HTML',
+                           reply_markup=word_keyboard(item['id']))
+
+
+async def send_audio_for_item(bot, chat_id, item, kind):
+    text = item['word'] if kind == 'w' else item['example']
+    label = 'نطق الكلمة' if kind == 'w' else 'نطق المثال'
+    path = None
+    try:
+        fd, path = tempfile.mkstemp(suffix='.mp3')
+        os.close(fd)
+        await make_audio(text, path)
+        with open(path, 'rb') as audio:
+            await bot.send_audio(chat_id=chat_id, audio=audio, title=label, performer='Deutsch Lernen')
+    except Exception:
+        log.exception('TTS failed')
+        await bot.send_message(chat_id=chat_id, text='تعذر إنشاء الصوت الآن. حاول مرة أخرى.')
+    finally:
+        if path and os.path.exists(path):
+            os.remove(path)
+
+
+def get_word_by_id(uid, word_id):
+    with db() as c:
+        return c.execute('SELECT * FROM words WHERE id=? AND user_id=?', (word_id, uid)).fetchone()
+
+
+def get_favorite_words(uid):
+    with db() as c:
+        return c.execute("SELECT w.* FROM words w JOIN favorites f ON f.word_id=w.id WHERE f.user_id=? ORDER BY w.id", (uid,)).fetchall()
+
+
+async def call_deepseek(messages):
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError('لم يتم ضبط DEEPSEEK_API_KEY في Railway Variables.')
+    payload = json.dumps({'model': DEEPSEEK_MODEL, 'messages': messages,
+                          'temperature': 0.2, 'max_tokens': 900}).encode('utf-8')
+    req = urllib.request.Request(DEEPSEEK_BASE_URL, data=payload,
+        headers={'Authorization': f'Bearer {DEEPSEEK_API_KEY}', 'Content-Type': 'application/json'},
+        method='POST')
+    def _request():
+        with urllib.request.urlopen(req, timeout=45) as response:
+            return json.loads(response.read().decode('utf-8'))
+    data = await asyncio.to_thread(_request)
+    return data['choices'][0]['message']['content'].strip()
+
+
+async def explain_with_ai(update, context, item, question=None):
+    if not DEEPSEEK_API_KEY:
+        await update.effective_message.reply_text('🤖 شرح AI غير مفعّل بعد. أضف DEEPSEEK_API_KEY في Railway → Variables.')
+        return
+    source = (f"الكلمة: {item['word']}\nالمعنى: {item['meaning']}\nالمثال: {item['example']}\n"
+              f"ترجمة المثال: {item['translation']}\nالقاعدة المكتوبة في المدخل: {grammar_from_word(item['word'])}")
+    system = (
+        "أنت مدرس ألماني يشرح بالعربية. التزم حصريًا ببيانات الدرس التالية. "
+        "اشرح نفس الكلمة ومعناها ومثالها فقط. لا تضف مفردات أو قواعد أو أمثلة خارج البيانات. "
+        "إذا كان السؤال يحتاج معلومة غير موجودة في البيانات فقل: هذه المعلومة غير موجودة في الملف التعليمي المضاف. "
+        "لا تستخدم معلوماتك العامة لسد النقص.\n\nبيانات الدرس:\n" + source
+    )
+    prompt = question or "اشرح الكلمة ومعناها ومثالها والقاعدة المكتوبة في بياناتها."
+    try:
+        answer = await call_deepseek([{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}])
+        await update.effective_message.reply_text('🤖 <b>شرح المدرس</b>\n\n' + html.escape(answer), parse_mode='HTML')
+    except Exception:
+        log.exception('DeepSeek request failed')
+        await update.effective_message.reply_text('تعذر الحصول على شرح AI. راجع مفتاح DeepSeek وإعدادات Railway.')
+
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid, data = q.from_user.id, q.data or ''
+    if data == 'next':
+        await deliver_next(context.bot, uid)
+        return
+    if data.startswith('answer:'):
+        parts = data.split(':')
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            item = get_word_by_id(uid, int(parts[1]))
+            opts = context.user_data.get(f"quiz_{parts[1]}", [])
+            idx = int(parts[2])
+            if item and idx < len(opts):
+                result = '✅ إجابة صحيحة! أحسنت.' if opts[idx] == item['meaning'] else f"❌ الإجابة الصحيحة: {item['meaning']}"
+                await q.message.reply_text(result)
+        return
+    parts = data.split(':')
+    if len(parts) < 2 or parts[0] not in ('audio', 'ai', 'quiz', 'save'):
+        return
+    action = parts[0]
+    kind, raw_id = (parts[1], parts[2]) if action == 'audio' and len(parts) == 3 else ('', parts[1])
+    if not raw_id.isdigit():
+        return
+    item = get_word_by_id(uid, int(raw_id))
+    if not item:
+        await q.message.reply_text('الكلمة لم تعد موجودة.')
+        return
+    if action == 'audio':
+        await send_audio_for_item(context.bot, uid, item, kind)
+    elif action == 'ai':
+        await explain_with_ai(update, context, item)
+    elif action == 'save':
+        with db() as c:
+            c.execute('INSERT OR IGNORE INTO favorites(user_id, word_id) VALUES(?,?)', (uid, item['id']))
+        await q.message.reply_text('⭐ تم حفظ الكلمة في قائمة المراجعة.')
+    elif action == 'quiz':
+        options = [item['meaning']]
+        for other in get_words(uid):
+            if other['id'] != item['id'] and other['meaning'] not in options:
+                options.append(other['meaning'])
+            if len(options) == 3:
+                break
+        if len(options) < 2:
+            await q.message.reply_text('أضف كلمتين على الأقل حتى أقدر أعمل اختبارًا من كلماتك.')
+            return
+        import random
+        random.shuffle(options)
+        context.user_data[f"quiz_{item['id']}"] = options
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(x[:60], callback_data=f"answer:{item['id']}:{i}")] for i, x in enumerate(options)])
+        await q.message.reply_text(f"🧠 ما معنى: {item['word']}؟", reply_markup=keyboard)
+
+
+async def ask_ai_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    words = get_words(update.effective_user.id)
+    if not words:
+        await update.message.reply_text('أضف كلمات أو ارفع ملفًا أولًا حتى يشرح المدرس من محتواك.')
+        return
+    context.user_data['awaiting_ai_question'] = True
+    await update.message.reply_text(
+        'اكتب الكلمة الموجودة في مكتبتك وسؤالك عنها في رسالة واحدة. مثال: اشرح warten auf. '
+        'سأجيب من بيانات الكلمة المحفوظة فقط، وأرفض أي معلومة خارجها.'
+    )
+
+
+async def favorites_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    words = get_favorite_words(update.effective_user.id)
+    if not words:
+        await update.message.reply_text('لسه مفيش كلمات محفوظة للمراجعة.')
+        return
+    lines = ['⭐ <b>كلمات المراجعة:</b>']
+    for i, w in enumerate(words, 1):
+        lines.append(f"{i}. <b>{html.escape(w['word'])}</b> — {html.escape(w['meaning'])}")
+    await update.message.reply_text('\n'.join(lines), parse_mode='HTML')
 
 
 async def deliver_next(bot, uid):
@@ -164,7 +323,7 @@ async def list_words(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text('قائمة الكلمات فارغة.'); return
     lines = ['📚 <b>كلماتك المحفوظة:</b>']
     for i, w in enumerate(words, 1):
-        lines.append(f"{i}. <b>{w['word']}</b> — {w['meaning']}")
+        lines.append(f"{i}. <b>{html.escape(w['word'])}</b> — {html.escape(w['meaning'])}")
     lines.append('\nلحذف كلمة استخدم: /delete رقم_الكلمة')
     await update.message.reply_text('\n'.join(lines), parse_mode='HTML')
 
@@ -437,6 +596,18 @@ async def import_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     t = update.message.text
+    if context.user_data.get('awaiting_ai_question'):
+        context.user_data['awaiting_ai_question'] = False
+        words = get_words(update.effective_user.id)
+        matched = next((w for w in words if w['word'].casefold() in t.casefold()), None)
+        if not matched:
+            await update.message.reply_text('لم أجد الكلمة في مكتبتك. اسأل عن كلمة محفوظة أو استخدم زر «شرح AI» في رسالة الكلمة.')
+            return
+        await explain_with_ai(update, context, matched, t)
+        return
+    if t == '🤖 اسأل المدرس AI': return await ask_ai_menu(update, context)
+    if t == '⭐ كلماتي المحفوظة': return await favorites_list(update, context)
+    if t == '🧠 اختبر نفسك': return await next_word(update, context)
     if t == '➕ إضافة كلمة': return await add_start(update, context)
     if t == '📚 كلماتي': return await list_words(update, context)
     if t == '▶️ أرسل كلمة الآن': return await next_word(update, context)
@@ -483,6 +654,7 @@ def main():
                 TRANSLATION: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_translation_step)]},
         fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True)
     app.add_handler(CommandHandler('start', start))
+    app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(conv)
     app.add_handler(CommandHandler('list', list_words))
     app.add_handler(CommandHandler('delete', delete_word))

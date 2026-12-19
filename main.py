@@ -309,6 +309,7 @@ EDGE_CHARS = " \t|;:=-\u2013\u2014\u060c,./\\\u2022*\u2192>\u2190<\u00b7~_#\"'\u
 
 GERMAN_ARTICLES = {'der', 'die', 'das', 'ein', 'eine', 'einen', 'einem', 'einer', 'dem', 'den', 'des'}
 GERMAN_COMMON = {'ich', 'du', 'er', 'sie', 'es', 'wir', 'ihr', 'nicht', 'und', 'ist', 'sind', 'mit', 'von', 'zu', 'zum', 'zur', 'auf', 'aus', 'bei', 'nach', 'für', 'fuer', 'über', 'ueber', 'im', 'am', 'um', 'wie', 'wo', 'wer', 'kein', 'keine', 'haben', 'sein', 'werden', 'auch', 'noch', 'sehr', 'schon', 'mein', 'dein', 'unser', 'wenn', 'dass', 'oder', 'aber', 'man', 'mich', 'dich', 'sich', 'hier', 'dort', 'heute', 'morgen', 'gern', 'gut', 'was'}
+GRAMMAR_TERMS = {'dativ', 'akkusativ', 'genitiv', 'nominativ', 'dat', 'akk', 'gen', 'nom', 'plural', 'singular', 'präposition', 'praeposition', 'verb', 'verben', 'nomen', 'adjektiv', 'lektion', 'kapitel', 'thema', 'teil', 'seite'}
 ENGLISH_COMMON = {'the', 'and', 'of', 'to', 'is', 'are', 'were', 'on', 'with', 'for', 'this', 'that', 'it', 'be', 'have', 'has', 'you', 'your', 'my', 'we', 'they', 'he', 'she', 'from', 'what', 'where', 'who', 'how', 'not', 'at', 'by', 'or', 'a', 'i', 'do', 'does', 'would', 'could', 'can'}
 
 
@@ -394,16 +395,28 @@ _NUM_PREFIX = re.compile(r'^\s*(?:\d+\s*[\.\)\-\u2013:]\s*|[\u2022\-\*\u00b7\u25
 
 def clean_word(w):
     w = _NUM_PREFIX.sub('', tidy(w))
-    w = strip_edges(w)
+    w = strip_edges(w, SENT_EDGE_CHARS)
+    if re.search(r'\b(?:Dat|Akk|Gen|Nom|usw|etw|jdn|jdm|z\.B)\.$', w): return w.rstrip(' ,;:\u2013\u2014-')
     return re.sub(r'[\s,.;:\u2013\u2014-]+$', '', w)
 
 
+def fix_parens(t):
+    t = re.sub(r'\(\s*\)', '', t).strip()
+    depth = 0
+    for ch in t:
+        if ch == '(': depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth < 0: return re.sub(r'\s+', ' ', re.sub(r'[()]', ' ', t)).strip()
+    return re.sub(r'\s+', ' ', re.sub(r'[()]', ' ', t)).strip() if depth else t
+
+
 def clean_sentence(x):
-    return strip_edges(_NUM_PREFIX.sub('', tidy(x)), SENT_EDGE_CHARS)
+    return strip_edges(fix_parens(_NUM_PREFIX.sub('', tidy(x))), SENT_EDGE_CHARS)
 
 
 def clean_meaning(m):
-    return strip_edges(_NUM_PREFIX.sub('', tidy(m)))
+    return strip_edges(fix_parens(_NUM_PREFIX.sub('', re.sub(r'(^|\s)[\u064b-\u065f\u0670]+', r'\1', tidy(m)))))
 
 
 # ---------- header recognition ----------
@@ -414,7 +427,7 @@ def header_role(cell):
     has_arab = 'arab' in k or 'عرب' in k
     has_tr = any(x in k for x in ('translation', 'uebersetzung', 'ترجم', 'معني', 'meaning', 'bedeutung'))
     has_de = any(x in k for x in ('german', 'deutsch', 'الماني', 'المانيه'))
-    has_word = any(x in k for x in ('word', 'wort', 'vokabel', 'كلم', 'مفرد', 'lemma', 'term'))
+    has_word = any(x in k for x in ('word', 'wort', 'vokabel', 'كلم', 'مفرد', 'lemma', 'term', 'verb', 'فعل', 'ausdruck', 'تعبير', 'عبار', 'اسم', 'substantiv', 'nomen'))
     if has_ex: return 'translation' if (has_arab or has_tr) else 'example'
     if has_arab or has_tr: return 'meaning'
     if has_de or has_word: return 'word'
@@ -554,6 +567,7 @@ def validate_entry(word, meaning, example='', translation=''):
     if ar_count(meaning) < 2 or ar_count(meaning) < lat_count(meaning) or len(meaning) > 250: return None
     if header_role(word) == 'word' and header_role(meaning) == 'meaning': return None
     if is_english_like(word): return None
+    if all(t.casefold() in GRAMMAR_TERMS for t in tokens(word)): return None      # titles like 'Dativ', 'Akkusativ'
     if example and (has_ar(example) or not has_lat(example) or len(example) > 300): example = ''
     if translation and (not has_ar(translation) or len(translation) > 300): translation = ''
     if not example: translation = ''
@@ -593,10 +607,44 @@ class ImportReport:
         self.leftover = []; self.arabic_rows = 0; self.has_arabic = False; self.has_latin = False; self.text_chars = 0
 
 
-def process_rows(rows, rep, out):
+def _ends_sentence(t):
+    return bool(re.search(r'[.!?]\W*$', t))
+
+
+def is_continuation(cells, last, prev_ok):
+    """True when a row is just the wrapped tail of the previous entry (cell text that overflowed onto a new line)."""
+    if not last or not prev_ok: return False
+    incomplete = last['word'].endswith('+') or (last['example'] != '—' and not last['example'].rstrip().endswith(('.', '!', '?', '؟')))
+    if not incomplete: return False
+    for c in cells:
+        k = script_kind(c)
+        if k in ('L', 'A'):
+            if ntok(c) > 6: return False
+        elif k == 'M':
+            if not any(kk == 'L' and _ends_sentence(t) for kk, t in split_script_runs(c)): return False
+        else: return False
+    return True
+
+
+def apply_continuation(last, cells):
+    for c in cells:
+        k = script_kind(c)
+        if k == 'L':
+            if last['word'].endswith('+') and re.fullmatch(r'(?:Dat|Akk|Gen|Nom)\.?', c): last['word'] = clean_word(last['word'] + ' ' + c)
+            elif last['example'] != '—': last['example'] = clean_sentence(last['example'] + ' ' + c)
+        elif k == 'A':
+            fld = 'translation' if last['translation'] != '—' else 'meaning'
+            last[fld] = clean_sentence(last[fld] + ' ' + c)
+        elif k == 'M' and last['example'] != '—':
+            ends = [re.sub(r'(?<=[.!?])\W+$', '', t) for kk, t in split_script_runs(c) if kk == 'L' and _ends_sentence(t)]
+            if ends: last['example'] = clean_sentence(last['example'] + ' ' + ends[-1])
+
+
+def process_rows(rows, rep, out, state=None):
     """rows: list of cell lists. Appends valid entries to `out`."""
     n = len(rows); i = 0
-    mapping = None; block_map = None; block_end = 0; last = None; prev_multi = False
+    state = state if state is not None else {}
+    mapping = state.get('mapping'); block_map = None; block_end = 0; last = None; prev_multi = False
 
     def nonempty_cells(r): return [c for c in r if c]
 
@@ -609,7 +657,9 @@ def process_rows(rows, rep, out):
         if has_ar(joined): rep.arabic_rows += 1
         hdr = detect_header(cells) if len(ne) >= 2 else None
         if hdr:
-            mapping, block_map = hdr, None; rep.rows_header += 1; i += 1; continue
+            mapping, block_map = hdr, None; state['mapping'] = hdr; rep.rows_header += 1; i += 1; continue
+        if is_continuation(ne, last, prev_multi):
+            apply_continuation(last, ne); i += 1; continue
         if len(ne) >= 2:
             if mapping is None and block_end <= i:
                 j = i
@@ -643,8 +693,9 @@ def process_rows(rows, rep, out):
             word_l, ar_l = nxt, line
         else:
             # a lone line right under a table row = text that wrapped inside the cell above
-            if was_multi and last and kind == 'A' and last['translation'] != '—':
-                last['translation'] = clean_sentence(last['translation'] + ' ' + line); prev_multi = True; i += 1; continue
+            if was_multi and last and kind == 'A' and ntok(line) <= 6:
+                fld = 'translation' if last['translation'] != '—' else 'meaning'
+                last[fld] = clean_sentence(last[fld] + ' ' + line); prev_multi = True; i += 1; continue
             if was_multi and last and kind == 'L' and last['example'] != '—':
                 last['example'] = clean_sentence(last['example'] + ' ' + line); prev_multi = True; i += 1; continue
             rep.rows_invalid += 1; rep.leftover.append(line); i += 1; continue
@@ -860,6 +911,26 @@ def detect_reversed_arabic(words):
 def _box_kind(b): return script_kind(b['text'])
 
 
+def _cell_text(g, med_h, reverse_ar):
+    """Text of one cell. Multi-line cells are read top-to-bottom; inside a line Arabic runs right-to-left."""
+    joined = ' '.join(b['text'] for b in g)
+    arabic = ar_count(joined) > lat_count(joined)
+    lines, parts = [], []
+    for b in sorted(g, key=lambda b: (b['y0'] + b['y1']) / 2):
+        yc = (b['y0'] + b['y1']) / 2
+        if lines and abs(yc - lines[-1][0]) <= 0.45 * med_h: lines[-1][1].append(b)
+        else: lines.append([yc, [b]])
+    for _, lb in lines:
+        if arabic:
+            body = [b for b in sorted(lb, key=lambda b: -b['x1']) if has_ar(b['text']) or lat_count(b['text']) or any(ch.isdigit() for ch in b['text'])]
+            punct = ''.join(b['text'] for b in lb if b not in body)        # lone ".", "!", "؟": detached visually, logically last
+            texts = [(b['text'][::-1] if (reverse_ar and has_ar(b['text'])) else b['text']) for b in body]
+            parts.append(' '.join(texts) + punct)
+        else:
+            parts.append(' '.join(b['text'] for b in sorted(lb, key=lambda b: b['x0'])))
+    return tidy(' '.join(parts))
+
+
 def rows_from_boxes(boxes, reverse_ar=False):
     """Rebuild table rows/cells from word boxes (works for text PDFs and OCR output)."""
     boxes = [b for b in boxes if b['text']]
@@ -880,16 +951,7 @@ def rows_from_boxes(boxes, reverse_ar=False):
             gap = b['x0'] - prev['x1']; kp, kb = _box_kind(prev), _box_kind(b)
             if gap > 0.8 * med_h or (kp and kb and kp != kb and gap > 0.3 * med_h): groups.append([b])
             else: groups[-1].append(b)
-        cells = []
-        for g in groups:
-            joined = ' '.join(b['text'] for b in g)
-            if ar_count(joined) > lat_count(joined):
-                body = [b for b in sorted(g, key=lambda b: -b['x1']) if has_ar(b['text']) or lat_count(b['text']) or any(ch.isdigit() for ch in b['text'])]
-                punct = [b['text'] for b in g if b not in body]      # lone ".", "!", "؟": visually detached, logically last
-                texts = [(b['text'][::-1] if (reverse_ar and has_ar(b['text'])) else b['text']) for b in body]
-                cells.append(tidy(' '.join(texts) + ''.join(punct))); continue
-            texts = [b['text'] for b in g]
-            cells.append(tidy(' '.join(texts)))
+        cells = [_cell_text(g, med_h, reverse_ar) for g in groups]
         rows.append(cells)
     return rows
 
@@ -1136,14 +1198,14 @@ def _dedupe(entries, rep):
 def analyze_document(doc, rep):
     rep.units_read = doc.units_read; rep.units_summary = doc.summary; rep.ocr_pages = doc.ocr_pages; rep.notes.extend(doc.notes)
     if doc.ocr_pages: rep.notes.append('تمت قراءة صفحات بـ OCR وقد يخطئ في الحروف العربية؛ راجع الكلمات المحفوظة.')
-    entries = []
+    entries = []; state = {}
     for unit in doc.units:
         rows = unit['rows'][:MAX_ROWS_PER_UNIT]
         text = ' '.join(c for r in rows for c in r)
         rep.text_chars += len(text)
         if has_ar(text): rep.has_arabic = True
         if has_lat(text): rep.has_latin = True
-        process_rows(rows, rep, entries)
+        process_rows(rows, rep, entries, state)
     return entries
 
 

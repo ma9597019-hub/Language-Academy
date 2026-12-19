@@ -10,8 +10,38 @@ from telegram.ext import Application, CommandHandler, MessageHandler, Conversati
 TOKEN=os.getenv('BOT_TOKEN','').strip(); DB_PATH=os.getenv('DB_PATH','data/bot.db')
 VOICE=os.getenv('TTS_VOICE','de-DE-KatjaNeural'); LANGUAGE=os.getenv('LEARNING_LANGUAGE','الألمانية 🇩🇪')
 DEFAULT_INTERVAL=int(os.getenv('DEFAULT_INTERVAL_MINUTES','15'))
-DEEPSEEK_API_KEY=os.getenv('DEEPSEEK_API_KEY','').strip(); DEEPSEEK_MODEL=os.getenv('DEEPSEEK_MODEL','deepseek-flash').strip()
-DEEPSEEK_BASE_URL=os.getenv('DEEPSEEK_BASE_URL','https://api.deepseek.com/chat/completions').strip()
+# ---- AI provider (all OpenAI-compatible) ----
+# Free options: groq | gemini | openrouter | custom (AI_BASE_URL + AI_API_KEY + AI_MODEL). Paid: qwen | deepseek.
+# AI_PROVIDER picks one explicitly; otherwise the first provider whose key variable exists is used.
+QWEN_API_KEY=(os.getenv('QWEN_API_KEY') or os.getenv('DASHSCOPE_API_KEY') or '').strip()
+AI_PRESETS={
+    'groq':('Groq','GROQ_API_KEY','https://api.groq.com/openai/v1/chat/completions','openai/gpt-oss-120b'),
+    'gemini':('Gemini','GEMINI_API_KEY','https://generativelanguage.googleapis.com/v1beta/openai/chat/completions','gemini-2.5-flash'),
+    'openrouter':('OpenRouter','OPENROUTER_API_KEY','https://openrouter.ai/api/v1/chat/completions','openai/gpt-oss-120b:free'),
+    'custom':('AI','AI_API_KEY','',''),
+}
+def _pick_provider():
+    forced=os.getenv('AI_PROVIDER','').strip().lower()
+    if forced: return forced
+    if QWEN_API_KEY: return 'qwen'
+    for name,(_,var,_,_) in AI_PRESETS.items():
+        if os.getenv(var,'').strip(): return name
+    return 'deepseek'
+AI_PROVIDER=_pick_provider()
+AI_FREE=AI_PROVIDER in AI_PRESETS          # free tiers: small chunks, one request at a time, wait on 429
+if AI_PROVIDER=='qwen':
+    AI_NAME='Qwen'
+    DEEPSEEK_API_KEY=QWEN_API_KEY; DEEPSEEK_MODEL=os.getenv('QWEN_MODEL','qwen-flash').strip()
+    # API keys are region-specific: Singapore (default), US: dashscope-us..., Beijing: dashscope.aliyuncs.com, HK: cn-hongkong.dashscope...
+    DEEPSEEK_BASE_URL=os.getenv('QWEN_BASE_URL','https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions').strip()
+elif AI_PROVIDER in AI_PRESETS:
+    AI_NAME,_var,_url,_model=AI_PRESETS[AI_PROVIDER]
+    DEEPSEEK_API_KEY=(os.getenv(_var) or os.getenv('AI_API_KEY') or '').strip()
+    DEEPSEEK_MODEL=(os.getenv('AI_MODEL') or _model).strip(); DEEPSEEK_BASE_URL=(os.getenv('AI_BASE_URL') or _url).strip()
+else:
+    AI_NAME='DeepSeek'
+    DEEPSEEK_API_KEY=os.getenv('DEEPSEEK_API_KEY','').strip(); DEEPSEEK_MODEL=os.getenv('DEEPSEEK_MODEL','deepseek-flash').strip()
+    DEEPSEEK_BASE_URL=os.getenv('DEEPSEEK_BASE_URL','https://api.deepseek.com/chat/completions').strip()
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s'); log=logging.getLogger(__name__)
 WORD,MEANING,EXAMPLE,TRANSLATION=range(4)
 SUPPORTED_EXTENSIONS={'.pdf','.csv','.tsv','.xlsx','.xlsm','.txt','.docx','.json','.html','.htm'}
@@ -87,23 +117,34 @@ def get_favorite_words(uid):
 
 def friendly_ai_error(msg):
     m=str(msg)
-    if 'HTTP 402' in m or 'Insufficient Balance' in m: return 'رصيد حساب DeepSeek غير كافٍ (402). اشحن الرصيد من platform.deepseek.com ثم أعد المحاولة.'
-    if 'HTTP 401' in m: return 'مفتاح DeepSeek API غير صحيح أو منتهي (401). راجع DEEPSEEK_API_KEY.'
-    if 'HTTP 429' in m: return 'عدد طلبات DeepSeek كبير جدًا (429). حاول بعد قليل.'
+    if 'HTTP 402' in m or 'Insufficient Balance' in m or 'Arrearage' in m or 'good standing' in m:
+        return f'رصيد حساب {AI_NAME} غير كافٍ أو الحساب متأخر السداد. اشحن الرصيد ثم أعد المحاولة.'
+    if 'HTTP 401' in m or 'invalid_api_key' in m or 'Incorrect API key' in m:
+        return f'مفتاح {AI_NAME} API غير صحيح أو منتهي (401). راجع المفتاح في Variables' + (' ورابط QWEN_BASE_URL.' if AI_PROVIDER=='qwen' else '.')
+    if 'HTTP 429' in m or 'rate limit' in m.lower() or 'quota' in m.lower(): return f'وصلت لحد الاستخدام المجاني في {AI_NAME} (429). انتظر دقيقة أو يوم حسب الحد، ثم أعد المحاولة.'
+    if 'HTTP 404' in m or 'model_not_found' in m: return f'اسم الموديل غير متاح لحسابك أو منطقتك. غيّر {"QWEN_MODEL" if AI_PROVIDER=="qwen" else ("AI_MODEL" if AI_FREE else "DEEPSEEK_MODEL")}.'
     return m
 
 
-async def call_deepseek(messages,max_tokens=4000,json_mode=False):
+def build_ai_payload(messages,max_tokens=4000,json_mode=False,minimal=False):
+    body={'model':DEEPSEEK_MODEL,'messages':messages,'temperature':0.1,'max_tokens':max_tokens}
+    if minimal:                                   # retry shape after HTTP 400: only universally supported fields
+        return body
+    if AI_PROVIDER=='qwen':
+        # Qwen3.x hybrid models may think by default; we want a direct answer (set QWEN_ENABLE_THINKING=1 to allow it).
+        if os.getenv('QWEN_ENABLE_THINKING','0')!='1': body['enable_thinking']=False
+    elif AI_PROVIDER=='groq':
+        if DEEPSEEK_MODEL.startswith('openai/gpt-oss'): body['reasoning_effort']='low'     # shorter hidden reasoning = fewer tokens
+    elif AI_PROVIDER=='deepseek':
+        body['thinking']={'type':'disabled'}
+    if json_mode: body['response_format']={'type':'json_object'}
+    return body
+
+
+async def call_deepseek(messages,max_tokens=4000,json_mode=False,minimal=False):
     if not DEEPSEEK_API_KEY:
-        raise RuntimeError('DEEPSEEK_API_KEY غير موجود في Railway Variables')
-    payload=json.dumps({
-        'model':DEEPSEEK_MODEL,
-        'messages':messages,
-        'temperature':0.1,
-        'max_tokens':max_tokens,
-        'thinking':{'type':'disabled'},
-        **({'response_format':{'type':'json_object'}} if json_mode else {})
-    }, ensure_ascii=False).encode('utf-8')
+        raise RuntimeError('مفتاح الـAI غير موجود: أضف GROQ_API_KEY أو GEMINI_API_KEY أو QWEN_API_KEY أو DEEPSEEK_API_KEY في Variables')
+    payload=json.dumps(build_ai_payload(messages,max_tokens,json_mode,minimal), ensure_ascii=False).encode('utf-8')
     req=urllib.request.Request(
         DEEPSEEK_BASE_URL, data=payload,
         headers={'Authorization':f'Bearer {DEEPSEEK_API_KEY}','Content-Type':'application/json'},
@@ -115,29 +156,29 @@ async def call_deepseek(messages,max_tokens=4000,json_mode=False):
                 body=response.read().decode('utf-8','replace')
         except urllib.error.HTTPError as exc:
             detail=exc.read().decode('utf-8','replace')[:1200]
-            raise RuntimeError(f'DeepSeek HTTP {exc.code}: {detail}') from exc
+            raise RuntimeError(f'{AI_NAME} HTTP {exc.code}: {detail}') from exc
         except Exception as exc:
-            raise RuntimeError(f'DeepSeek connection error: {type(exc).__name__}: {exc}') from exc
+            raise RuntimeError(f'{AI_NAME} connection error: {type(exc).__name__}: {exc}') from exc
         try:
             data=json.loads(body)
             content=data['choices'][0]['message'].get('content')
             if not content or not str(content).strip():
-                raise RuntimeError(f'DeepSeek returned empty content: {body[:500]}')
+                raise RuntimeError(f'{AI_NAME} returned empty content: {body[:500]}')
             return str(content).strip()
         except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f'Unexpected DeepSeek response: {body[:1000]}') from exc
+            raise RuntimeError(f'Unexpected {AI_NAME} response: {body[:1000]}') from exc
     return await asyncio.to_thread(request)
 
 async def explain_with_ai(update,context,item,question=None):
     if not DEEPSEEK_API_KEY:
-        await update.effective_message.reply_text('🤖 أضف DEEPSEEK_API_KEY في Railway → Variables لتفعيل المدرس AI.'); return
+        await update.effective_message.reply_text('🤖 أضف GROQ_API_KEY (مجاني) أو أي مفتاح AI آخر في Variables لتفعيل المدرس AI.'); return
     source=f"الكلمة: {item['word']}\nالمعنى: {item['meaning']}\nالمثال: {item['example']}\nترجمة المثال: {item['translation']}\nالقاعدة: {grammar_from_word(item['word'])}"
     system='أنت مدرس ألماني يشرح بالعربية. التزم حصريًا ببيانات الدرس التالية. لا تخترع معلومات أو أمثلة. إذا كانت المعلومة غير موجودة فقل: هذه المعلومة غير موجودة في الملف التعليمي المضاف.\n\n'+source
     try:
         answer=await call_deepseek([{'role':'system','content':system},{'role':'user','content':question or 'اشرح الكلمة ومثالها والقاعدة الموجودة في بياناتها.'}])
         await update.effective_message.reply_text('🤖 <b>شرح المدرس</b>\n\n'+html.escape(answer),parse_mode='HTML')
     except Exception as exc:
-        log.exception('DeepSeek request failed')
+        log.exception('AI request failed')
         detail=str(exc).replace(DEEPSEEK_API_KEY,'[API KEY]')[:500]
         await update.effective_message.reply_text('تعذر الحصول على شرح AI. سبب المشكلة:\n'+friendly_ai_error(detail))
 
@@ -251,9 +292,10 @@ IMPORT_MAX_BYTES = int(os.getenv('IMPORT_MAX_MB', '15')) * 1024 * 1024
 OCR_LANGS = os.getenv('OCR_LANGS', 'deu+ara+eng')
 OCR_MAX_PAGES = int(os.getenv('OCR_MAX_PAGES', '60'))
 OCR_DPI = int(os.getenv('OCR_DPI', '300'))
-AI_CHUNK_CHARS = int(os.getenv('AI_CHUNK_CHARS', '3200'))
+AI_CHUNK_CHARS = int(os.getenv('AI_CHUNK_CHARS', '2000' if AI_FREE else '3200'))
+AI_MAX_OUT = int(os.getenv('AI_MAX_OUT', '3000' if AI_FREE else '6000'))
 AI_MAX_CHUNKS = int(os.getenv('AI_MAX_CHUNKS', '40'))
-AI_CONCURRENCY = 3
+AI_CONCURRENCY = int(os.getenv('AI_CONCURRENCY', '1' if AI_FREE else '3'))
 WORD_MAX_TOKENS = 8
 MAX_ROWS_PER_UNIT = 50000
 
@@ -1057,17 +1099,19 @@ async def ai_extract(lines, rep):
                   'one pair per line, or German and Arabic on separate lines. Ignore headings, page numbers and column titles. '
                   'If an example or translation is not in the text use an empty string. If the text has no German-Arabic vocabulary return {"words":[]}.\n'
                   'Output format: {"words":[{"word":"...","meaning":"...","example":"...","translation":"..."}]}\n\nTEXT:\n' + chunk)
-        last = None
-        for attempt in range(2):
+        last = None; jm = True; minimal = False
+        for attempt in range(3):
             try:
                 async with sem:
-                    ans = await call_deepseek([{'role': 'system', 'content': AI_SYSTEM}, {'role': 'user', 'content': prompt}], max_tokens=6000, json_mode=True)
+                    kw = {'minimal': True} if minimal else {}
+                    ans = await call_deepseek([{'role': 'system', 'content': AI_SYSTEM}, {'role': 'user', 'content': prompt}], max_tokens=AI_MAX_OUT, json_mode=jm, **kw)
                 items = _ai_items_from(_json_from_ai(ans))
-                good = [e for e in (ground_item(it, chunk) for it in items) if e]
-                return good
+                return [e for e in (ground_item(it, chunk) for it in items) if e]
             except Exception as exc:
-                last = exc
-                if any(c in str(exc) for c in ('HTTP 401', 'HTTP 402')): break      # retrying cannot help
+                last = exc; err = str(exc)
+                if any(c in err for c in ('HTTP 401', 'HTTP 402')): break          # retrying cannot help
+                if 'HTTP 429' in err: await asyncio.sleep(20 * (attempt + 1)); continue   # free-tier rate limit: wait
+                if 'HTTP 400' in err and not minimal: jm, minimal = False, True; continue   # provider rejected an optional field
                 await asyncio.sleep(1.5 * (attempt + 1))
         msg = friendly_ai_error(str(last).replace(DEEPSEEK_API_KEY, '[API KEY]'))[:260] if DEEPSEEK_API_KEY else str(last)[:220]
         rep.ai_errors.append(f'الجزء {idx}: {msg}'); return []
@@ -1111,7 +1155,7 @@ def explain_failure(rep):
     if not rep.has_latin: return 'وجدت نصًا عربيًا فقط بدون كلمات ألمانية.'
     reason = 'وجدت نصًا ألمانيًا وعربيًا لكن لم أستطع ربط كل كلمة بمعناها بثقة.'
     if rep.ai_errors: reason += ' فشل تحليل AI: ' + rep.ai_errors[0]
-    elif not DEEPSEEK_API_KEY: reason += ' تحليل AI غير مفعّل (DEEPSEEK_API_KEY غير موجود).'
+    elif not DEEPSEEK_API_KEY: reason += ' تحليل AI غير مفعّل (لا يوجد مفتاح AI في Variables).'
     else: reason += ' لم يجد AI مفردات موثوقة موجودة فعلًا في الملف.'
     return reason
 
@@ -1274,7 +1318,7 @@ async def post_init(app:Application):
     commands=[BotCommand('start','تشغيل البوت'),BotCommand('add','إضافة كلمة'),BotCommand('upload','إضافة ملف كلمات'),BotCommand('next','إرسال كلمة الآن'),BotCommand('interval','تغيير المدة: /interval 1'),BotCommand('pause','إيقاف الإرسال'),BotCommand('resume','استكمال الإرسال'),BotCommand('list','كلماتي'),BotCommand('favorites','كلماتي المحفوظة'),BotCommand('ai','اسأل المدرس AI'),BotCommand('stats','إحصائياتي'),BotCommand('import_cancel','التراجع عن آخر استيراد ملف')]
     await app.bot.set_my_commands(commands); app.create_task(scheduler(app))
 def main():
-    if not TOKEN: raise RuntimeError('BOT_TOKEN is missing. Set it in Railway Variables.')
+    if not TOKEN: raise RuntimeError('BOT_TOKEN is missing. Set it in the environment variables.')
     init_db(); app=Application.builder().token(TOKEN).post_init(post_init).build()
     conv=ConversationHandler(entry_points=[CommandHandler('add',add_start),MessageHandler(filters.Regex('^➕ إضافة كلمة$'),add_start)],states={WORD:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_word_step)],MEANING:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_meaning_step)],EXAMPLE:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_example_step)],TRANSLATION:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_translation_step)]},fallbacks=[CommandHandler('cancel',cancel),MessageHandler(MENU_FILTER,menu_during_conversation)],allow_reentry=True)
     app.add_handler(CommandHandler('start',start)); app.add_handler(CallbackQueryHandler(callbacks)); app.add_handler(conv)

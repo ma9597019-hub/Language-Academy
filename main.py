@@ -122,6 +122,7 @@ def friendly_ai_error(msg):
     if 'HTTP 401' in m or 'invalid_api_key' in m or 'Incorrect API key' in m:
         return f'مفتاح {AI_NAME} API غير صحيح أو منتهي (401). راجع المفتاح في Variables' + (' ورابط QWEN_BASE_URL.' if AI_PROVIDER=='qwen' else '.')
     if 'HTTP 429' in m or 'rate limit' in m.lower() or 'quota' in m.lower(): return f'وصلت لحد الاستخدام المجاني في {AI_NAME} (429). انتظر دقيقة أو يوم حسب الحد، ثم أعد المحاولة.'
+    if 'error code: 1010' in m or 'HTTP 403' in m: return f'{AI_NAME} رفض الطلب (403). غالبًا حجب Cloudflare أو مفتاح/منطقة غير مسموحة. تأكد من المفتاح وأن سيرفرك غير محجوب.'
     if 'HTTP 404' in m or 'model_not_found' in m: return f'اسم الموديل غير متاح لحسابك أو منطقتك. غيّر {"QWEN_MODEL" if AI_PROVIDER=="qwen" else ("AI_MODEL" if AI_FREE else "DEEPSEEK_MODEL")}.'
     return m
 
@@ -147,7 +148,8 @@ async def call_deepseek(messages,max_tokens=4000,json_mode=False,minimal=False):
     payload=json.dumps(build_ai_payload(messages,max_tokens,json_mode,minimal), ensure_ascii=False).encode('utf-8')
     req=urllib.request.Request(
         DEEPSEEK_BASE_URL, data=payload,
-        headers={'Authorization':f'Bearer {DEEPSEEK_API_KEY}','Content-Type':'application/json'},
+        # Cloudflare-fronted APIs (Groq, ...) reject urllib's default User-Agent with 403 / error code 1010
+        headers={'Authorization':f'Bearer {DEEPSEEK_API_KEY}','Content-Type':'application/json','Accept':'application/json','User-Agent':'GermanVocabBot/1.0 (+python)'},
         method='POST'
     )
     def request():

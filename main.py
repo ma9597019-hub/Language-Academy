@@ -5,9 +5,17 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import edge_tts
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
-from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, filters, CallbackQueryHandler
+from telegram.ext import Application, CommandHandler, MessageHandler, ConversationHandler, ContextTypes, filters, CallbackQueryHandler, TypeHandler, ApplicationHandlerStop
 
 TOKEN=os.getenv('BOT_TOKEN','').strip(); DB_PATH=os.getenv('DB_PATH','data/bot.db')
+# ---- Access control: who may use the bot ----
+# ADMIN_IDS      : Telegram numeric IDs (comma separated) that can run /allow /disallow /users. Always allowed.
+# ALLOWED_USER_IDS: fixed allow-list. Extra users can be added at runtime by an admin with /allow <id>.
+# If both variables are empty the bot stays open to everyone (old behaviour).
+def _ids(name): return {int(x) for x in re.findall(r'-?\d+',os.getenv(name,''))}
+ADMIN_IDS=_ids('ADMIN_IDS')|_ids('ADMIN_ID'); ALLOWED_IDS=_ids('ALLOWED_USER_IDS')
+# MAX_USERS: hard cap on people who can use the bot (default 2). Strangers get NO reply at all (the bot looks dead to them).
+MAX_USERS=int(os.getenv('MAX_USERS','2') or 2)
 VOICE=os.getenv('TTS_VOICE','de-DE-KatjaNeural'); LANGUAGE=os.getenv('LEARNING_LANGUAGE','الألمانية 🇩🇪')
 DEFAULT_INTERVAL=int(os.getenv('DEFAULT_INTERVAL_MINUTES','15'))
 # ---- AI provider (all OpenAI-compatible) ----
@@ -57,8 +65,34 @@ def init_db():
         c.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, interval_min INTEGER NOT NULL DEFAULT 15, active INTEGER NOT NULL DEFAULT 1, next_at TEXT, cursor INTEGER NOT NULL DEFAULT 0)')
         c.execute('CREATE TABLE IF NOT EXISTS words (id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,word TEXT NOT NULL,meaning TEXT NOT NULL,example TEXT NOT NULL,translation TEXT NOT NULL,created_at TEXT NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS favorites (user_id INTEGER NOT NULL,word_id INTEGER NOT NULL,PRIMARY KEY(user_id,word_id))')
+        c.execute('CREATE TABLE IF NOT EXISTS allowed_users (user_id INTEGER PRIMARY KEY, added_at TEXT NOT NULL)')
         cols={r[1] for r in c.execute('PRAGMA table_info(words)')}
         if 'import_batch' not in cols: c.execute('ALTER TABLE words ADD COLUMN import_batch TEXT')
+
+def access_restricted():
+    return bool(ADMIN_IDS or ALLOWED_IDS)
+
+def effective_allowed():
+    """Ordered allow-list capped at MAX_USERS: admins first, then ALLOWED_USER_IDS, then users added with /allow."""
+    with db() as c: dyn=[r['user_id'] for r in c.execute('SELECT user_id FROM allowed_users ORDER BY added_at, rowid')]
+    ordered=[]
+    for uid in sorted(ADMIN_IDS)+sorted(ALLOWED_IDS)+dyn:
+        if uid not in ordered: ordered.append(uid)
+    return ordered[:MAX_USERS]
+
+def is_allowed(uid):
+    if not access_restricted(): return True
+    return uid in effective_allowed()
+
+def allow_user(uid):
+    """Returns False when the cap is already reached."""
+    if uid in effective_allowed(): return True
+    if len(effective_allowed())>=MAX_USERS: return False
+    with db() as c: c.execute('INSERT OR IGNORE INTO allowed_users(user_id,added_at) VALUES(?,?)',(uid,datetime.now(timezone.utc).isoformat()))
+    return uid in effective_allowed()
+
+def disallow_user(uid):
+    with db() as c: return c.execute('DELETE FROM allowed_users WHERE user_id=?',(uid,)).rowcount
 
 def ensure_user(uid):
     due=(datetime.now(timezone.utc)+timedelta(minutes=DEFAULT_INTERVAL)).isoformat()
@@ -1364,6 +1398,42 @@ async def text_router(update:Update,context:ContextTypes.DEFAULT_TYPE):
 async def menu_during_conversation(update,context):
     for k in ('word','meaning','example'): context.user_data.pop(k,None)
     await text_router(update,context); return ConversationHandler.END
+async def access_gate(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    """Runs before every handler (group -1). Anyone outside the allow-list gets no answer at all."""
+    if not access_restricted(): return
+    user=update.effective_user
+    if user and is_allowed(user.id): return
+    log.info('Ignored user %s (not on the allow-list)',user.id if user else None)
+    raise ApplicationHandlerStop
+
+async def myid(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(f'رقمك على تيليجرام: <code>{update.effective_user.id}</code>',parse_mode='HTML')
+
+def _admin_only(update): return update.effective_user and update.effective_user.id in ADMIN_IDS
+
+def _target_id(context):
+    m=re.fullmatch(r'-?\d+',(context.args[0] if context.args else '').strip())
+    return int(m.group()) if m else None
+
+async def allow_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    if not _admin_only(update): await update.effective_message.reply_text('هذا الأمر للمشرف فقط.'); return
+    uid=_target_id(context)
+    if uid is None: await update.effective_message.reply_text('الاستخدام: /allow 123456789'); return
+    if allow_user(uid): await update.effective_message.reply_text(f'✅ تمت إضافة {uid}.')
+    else: await update.effective_message.reply_text(f'⛔ اكتمل العدد ({MAX_USERS}). احذف أحدهم بـ /disallow أو ارفع MAX_USERS.')
+
+async def disallow_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    if not _admin_only(update): await update.effective_message.reply_text('هذا الأمر للمشرف فقط.'); return
+    uid=_target_id(context)
+    if uid is None: await update.effective_message.reply_text('الاستخدام: /disallow 123456789'); return
+    if uid in ADMIN_IDS or uid in ALLOWED_IDS: await update.effective_message.reply_text('هذا الرقم مثبّت في متغيرات البيئة (ADMIN_IDS/ALLOWED_USER_IDS)، احذفه من هناك.'); return
+    await update.effective_message.reply_text(f'🗑 تم حذف {uid}.' if disallow_user(uid) else 'هذا الرقم غير موجود في القائمة.')
+
+async def users_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    if not _admin_only(update): await update.effective_message.reply_text('هذا الأمر للمشرف فقط.'); return
+    ids=effective_allowed()
+    await update.effective_message.reply_text(f'المسموح لهم ({len(ids)}/{MAX_USERS}): '+(' ، '.join(f'<code>{i}</code>' for i in ids) if ids else '—'),parse_mode='HTML')
+
 async def scheduler(app:Application):
     while True:
         try:
@@ -1371,6 +1441,7 @@ async def scheduler(app:Application):
             now=datetime.now(timezone.utc)
             for u in users:
                 try:
+                    if not is_allowed(u['user_id']): continue          # removed from the allow-list: stop sending
                     due=datetime.fromisoformat(u['next_at']) if u['next_at'] else now
                     if due<=now:
                         if get_words(u['user_id']): await deliver_next(app.bot,u['user_id'])
@@ -1379,12 +1450,14 @@ async def scheduler(app:Application):
         except Exception: log.exception('Scheduler loop failed')
         await asyncio.sleep(15)
 async def post_init(app:Application):
-    commands=[BotCommand('start','تشغيل البوت'),BotCommand('add','إضافة كلمة'),BotCommand('upload','إضافة ملف كلمات'),BotCommand('next','إرسال كلمة الآن'),BotCommand('interval','تغيير المدة: /interval 1'),BotCommand('pause','إيقاف الإرسال'),BotCommand('resume','استكمال الإرسال'),BotCommand('list','كلماتي'),BotCommand('favorites','كلماتي المحفوظة'),BotCommand('ai','اسأل المدرس AI'),BotCommand('stats','إحصائياتي'),BotCommand('import_cancel','التراجع عن آخر استيراد ملف')]
+    commands=[BotCommand('start','تشغيل البوت'),BotCommand('add','إضافة كلمة'),BotCommand('upload','إضافة ملف كلمات'),BotCommand('next','إرسال كلمة الآن'),BotCommand('interval','تغيير المدة: /interval 1'),BotCommand('pause','إيقاف الإرسال'),BotCommand('resume','استكمال الإرسال'),BotCommand('list','كلماتي'),BotCommand('favorites','كلماتي المحفوظة'),BotCommand('ai','اسأل المدرس AI'),BotCommand('stats','إحصائياتي'),BotCommand('myid','معرفة رقمك على تيليجرام'),BotCommand('import_cancel','التراجع عن آخر استيراد ملف')]
     await app.bot.set_my_commands(commands); app.create_task(scheduler(app))
 def main():
     if not TOKEN: raise RuntimeError('BOT_TOKEN is missing. Set it in the environment variables.')
     init_db(); app=Application.builder().token(TOKEN).post_init(post_init).build()
     conv=ConversationHandler(entry_points=[CommandHandler('add',add_start),MessageHandler(filters.Regex('^➕ إضافة كلمة$'),add_start)],states={WORD:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_word_step)],MEANING:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_meaning_step)],EXAMPLE:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_example_step)],TRANSLATION:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_translation_step)]},fallbacks=[CommandHandler('cancel',cancel),MessageHandler(MENU_FILTER,menu_during_conversation)],allow_reentry=True)
+    app.add_handler(TypeHandler(Update,access_gate),group=-1)
+    for name,fn in (('myid',myid),('allow',allow_cmd),('disallow',disallow_cmd),('users',users_cmd)): app.add_handler(CommandHandler(name,fn))
     app.add_handler(CommandHandler('start',start)); app.add_handler(CallbackQueryHandler(callbacks)); app.add_handler(conv)
     app.add_handler(CommandHandler('list',list_words)); app.add_handler(CommandHandler('delete',delete_word)); app.add_handler(CommandHandler('next',next_word)); app.add_handler(CommandHandler('pause',pause)); app.add_handler(CommandHandler('resume',resume)); app.add_handler(CommandHandler('interval',interval)); app.add_handler(CommandHandler('stats',stats)); app.add_handler(CommandHandler('favorites',favorites_list)); app.add_handler(CommandHandler('ai',ai_command)); app.add_handler(CommandHandler('upload',upload_prompt)); app.add_handler(CommandHandler('import_confirm',import_confirm)); app.add_handler(CommandHandler('import_cancel',import_cancel))
     app.add_handler(MessageHandler(filters.Document.ALL,file_upload)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_router)); app.run_polling(drop_pending_updates=True)

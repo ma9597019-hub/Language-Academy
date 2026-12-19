@@ -68,6 +68,7 @@ def init_db():
         c.execute('CREATE TABLE IF NOT EXISTS allowed_users (user_id INTEGER PRIMARY KEY, added_at TEXT NOT NULL)')
         cols={r[1] for r in c.execute('PRAGMA table_info(words)')}
         if 'import_batch' not in cols: c.execute('ALTER TABLE words ADD COLUMN import_batch TEXT')
+        if 'translation_ai' not in cols: c.execute('ALTER TABLE words ADD COLUMN translation_ai INTEGER NOT NULL DEFAULT 0')
 
 def access_restricted():
     return bool(ADMIN_IDS or ALLOWED_IDS)
@@ -140,8 +141,69 @@ def grammar_from_word(word):
     low=word.casefold(); return 'Akkusativ' if 'akk' in low else ('Dativ' if 'dat' in low else 'غير محدد في بيانات الكلمة')
 
 async def send_word(bot,chat_id,item):
-    caption=f"🇩🇪 <b>DEUTSCH LERNEN</b>\n━━━━━━━━━━━━━━\n📚 <b>{html.escape(item['word'])}</b>\n🇪🇬 <b>المعنى:</b> {html.escape(item['meaning'])}\n\n📝 <b>Beispiel | مثال</b>\n{html.escape(item['example'])}\n🇪🇬 <b>ترجمة المثال:</b> {html.escape(item['translation'])}\n\n📌 <b>Grammatik | القاعدة:</b> {html.escape(grammar_from_word(item['word']))}"
+    item=dict(item)
+    if item.get('example') not in (None,'','—') and item.get('translation') in (None,'','—') and DEEPSEEK_API_KEY:
+        try:                                  # missing example translation -> translate once with AI and remember it
+            res=await asyncio.wait_for(translate_examples_for([item]),timeout=40)
+            if item['id'] in res: item['translation']=res[item['id']]; item['translation_ai']=1
+        except Exception as exc: log.warning('On-demand example translation failed: %s',exc)
+    tr=html.escape(item['translation'])+(' <i>(ترجمة تلقائية)</i>' if item.get('translation_ai') and item['translation'] not in ('','—') else '')
+    caption=f"🇩🇪 <b>DEUTSCH LERNEN</b>\n━━━━━━━━━━━━━━\n📚 <b>{html.escape(item['word'])}</b>\n🇪🇬 <b>المعنى:</b> {html.escape(item['meaning'])}\n\n📝 <b>Beispiel | مثال</b>\n{html.escape(item['example'])}\n🇪🇬 <b>ترجمة المثال:</b> {tr}\n\n📌 <b>Grammatik | القاعدة:</b> {html.escape(grammar_from_word(item['word']))}"
     await bot.send_message(chat_id=chat_id,text=caption,parse_mode='HTML',reply_markup=word_keyboard(item['id']))
+
+async def ai_json(messages,max_tokens):
+    """AI call that survives free-tier quirks: waits on 429, drops optional fields on 400, stops on 401/402."""
+    jm,minimal,last=True,False,None
+    for attempt in range(3):
+        try:
+            return await call_deepseek(messages,max_tokens=max_tokens,json_mode=jm,**({'minimal':True} if minimal else {}))
+        except Exception as exc:
+            last=exc; err=str(exc)
+            if any(c in err for c in ('HTTP 401','HTTP 402')): break
+            if 'HTTP 429' in err: await asyncio.sleep(20*(attempt+1)); continue
+            if 'HTTP 400' in err and not minimal: jm,minimal=False,True; continue
+            await asyncio.sleep(1.5*(attempt+1))
+    raise last
+
+async def translate_examples_for(items):
+    """items: dicts with id/example. Returns {id: arabic} and stores it in SQLite (translation_ai=1)."""
+    payload=[{'id':i['id'],'de':i['example']} for i in items]
+    prompt=('Translate each German example sentence into clear Modern Standard Arabic. Keep the meaning exact, do not add or explain anything. '
+            'Reply with JSON only: {"items":[{"id":<same id>,"ar":"<Arabic translation>"}]}\n\n'+json.dumps(payload,ensure_ascii=False))
+    ans=await ai_json([{'role':'system','content':'You are a precise German-to-Arabic translator. Reply with JSON only.'},{'role':'user','content':prompt}],max_tokens=min(3000,200+len(items)*120))
+    data=_json_from_ai(ans)
+    rows=data.get('items',data.get('translations',[])) if isinstance(data,dict) else data
+    wanted={i['id'] for i in items}; out={}
+    for r in rows if isinstance(rows,list) else []:
+        if not isinstance(r,dict): continue
+        try: wid=int(r.get('id'))
+        except (TypeError,ValueError): continue
+        ar=clean_sentence(r.get('ar') or r.get('translation') or '')
+        if wid in wanted and has_ar(ar) and len(ar)<=400: out[wid]=ar
+    if out:
+        with db() as c: c.executemany("UPDATE words SET translation=?,translation_ai=1 WHERE id=? AND (translation='—' OR translation='')",[(v,k) for k,v in out.items()])
+    return out
+
+def words_missing_translation(uid):
+    with db() as c: return [dict(r) for r in c.execute("SELECT id,example FROM words WHERE user_id=? AND example NOT IN ('','—') AND (translation='—' OR translation='') ORDER BY id",(uid,))]
+
+async def translate_examples_cmd(update:Update,context:ContextTypes.DEFAULT_TYPE):
+    uid=update.effective_user.id; msg=update.effective_message
+    if not DEEPSEEK_API_KEY: await msg.reply_text('🤖 أضف مفتاح AI (مثل GROQ_API_KEY) في Variables أولًا.'); return
+    todo=words_missing_translation(uid)
+    if not todo: await msg.reply_text('كل الأمثلة عندها ترجمة ✅'); return
+    status=await msg.reply_text(f'⏳ جاري ترجمة {len(todo)} مثال بالـAI...')
+    done=failed=0; error=''
+    for k in range(0,len(todo),15):
+        chunk=todo[k:k+15]
+        try:
+            res=await translate_examples_for(chunk); done+=len(res); failed+=len(chunk)-len(res)
+        except Exception as exc:
+            failed+=len(chunk); error=friendly_ai_error(exc); log.warning('translate_examples chunk failed: %s',exc)
+            if any(c in str(exc) for c in ('HTTP 401','HTTP 402')): failed+=len(todo)-k-len(chunk); break
+    try: await status.delete()
+    except Exception: pass
+    await msg.reply_text(f'✅ تمت ترجمة {done} مثال.'+(f'\n⚠️ تعذّر {failed}. '+error if failed else '')+'\nالترجمة تلقائية بالـAI وتظهر عليها علامة (ترجمة تلقائية).')
 
 def get_word_by_id(uid,wid):
     with db() as c: return c.execute('SELECT * FROM words WHERE id=? AND user_id=?',(wid,uid)).fetchone()
@@ -1329,6 +1391,8 @@ def format_report(rep, saved_entries=()):
     elif saved_entries:
         lines.append('\n<b>أمثلة مما تم حفظه:</b>')
         for e in list(saved_entries)[:5]: lines.append(f"• {html.escape(e['word'])} — {html.escape(e['meaning'])}")
+        missing=sum(1 for e in saved_entries if e['example']!='—' and e['translation']=='—')
+        if missing: lines.append(f'\n💡 {missing} مثال بدون ترجمة. اكتب /translate_examples لترجمتها بالـAI.')
         lines.append('\nللتراجع عن هذا الاستيراد: /import_cancel')
     elif rep.extracted and not rep.saved: lines.append('\nℹ️ كل الكلمات موجودة مسبقًا في مكتبتك.')
     return '\n'.join(lines)[:3900]
@@ -1407,7 +1471,11 @@ async def access_gate(update:Update,context:ContextTypes.DEFAULT_TYPE):
     raise ApplicationHandlerStop
 
 async def myid(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(f'رقمك على تيليجرام: <code>{update.effective_user.id}</code>',parse_mode='HTML')
+    uid=update.effective_user.id
+    role='👑 مشرف' if uid in ADMIN_IDS else ('✅ مستخدم مسموح' if is_allowed(uid) else '—')
+    note='' if uid in ADMIN_IDS or not ADMIN_IDS else '\nلو عايز تبقى مشرف: ضع هذا الرقم في ADMIN_ID في Variables ثم أعد النشر.'
+    if not ADMIN_IDS: note='\n⚠️ ADMIN_ID غير مضبوط، فلا يوجد مشرف. ضع رقمك فيه ثم أعد النشر.'
+    await update.effective_message.reply_text(f'رقمك على تيليجرام: <code>{uid}</code>\nصلاحيتك: {role}{note}',parse_mode='HTML')
 
 def _admin_only(update): return update.effective_user and update.effective_user.id in ADMIN_IDS
 
@@ -1450,13 +1518,14 @@ async def scheduler(app:Application):
         except Exception: log.exception('Scheduler loop failed')
         await asyncio.sleep(15)
 async def post_init(app:Application):
-    commands=[BotCommand('start','تشغيل البوت'),BotCommand('add','إضافة كلمة'),BotCommand('upload','إضافة ملف كلمات'),BotCommand('next','إرسال كلمة الآن'),BotCommand('interval','تغيير المدة: /interval 1'),BotCommand('pause','إيقاف الإرسال'),BotCommand('resume','استكمال الإرسال'),BotCommand('list','كلماتي'),BotCommand('favorites','كلماتي المحفوظة'),BotCommand('ai','اسأل المدرس AI'),BotCommand('stats','إحصائياتي'),BotCommand('myid','معرفة رقمك على تيليجرام'),BotCommand('import_cancel','التراجع عن آخر استيراد ملف')]
+    commands=[BotCommand('start','تشغيل البوت'),BotCommand('add','إضافة كلمة'),BotCommand('upload','إضافة ملف كلمات'),BotCommand('next','إرسال كلمة الآن'),BotCommand('interval','تغيير المدة: /interval 1'),BotCommand('pause','إيقاف الإرسال'),BotCommand('resume','استكمال الإرسال'),BotCommand('list','كلماتي'),BotCommand('favorites','كلماتي المحفوظة'),BotCommand('ai','اسأل المدرس AI'),BotCommand('stats','إحصائياتي'),BotCommand('myid','معرفة رقمك على تيليجرام'),BotCommand('translate_examples','ترجمة الأمثلة الناقصة بالـAI'),BotCommand('import_cancel','التراجع عن آخر استيراد ملف')]
     await app.bot.set_my_commands(commands); app.create_task(scheduler(app))
 def main():
     if not TOKEN: raise RuntimeError('BOT_TOKEN is missing. Set it in the environment variables.')
     init_db(); app=Application.builder().token(TOKEN).post_init(post_init).build()
     conv=ConversationHandler(entry_points=[CommandHandler('add',add_start),MessageHandler(filters.Regex('^➕ إضافة كلمة$'),add_start)],states={WORD:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_word_step)],MEANING:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_meaning_step)],EXAMPLE:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_example_step)],TRANSLATION:[MessageHandler(filters.TEXT & ~filters.COMMAND & ~MENU_FILTER,add_translation_step)]},fallbacks=[CommandHandler('cancel',cancel),MessageHandler(MENU_FILTER,menu_during_conversation)],allow_reentry=True)
     app.add_handler(TypeHandler(Update,access_gate),group=-1)
+    app.add_handler(CommandHandler('translate_examples',translate_examples_cmd))
     for name,fn in (('myid',myid),('allow',allow_cmd),('disallow',disallow_cmd),('users',users_cmd)): app.add_handler(CommandHandler(name,fn))
     app.add_handler(CommandHandler('start',start)); app.add_handler(CallbackQueryHandler(callbacks)); app.add_handler(conv)
     app.add_handler(CommandHandler('list',list_words)); app.add_handler(CommandHandler('delete',delete_word)); app.add_handler(CommandHandler('next',next_word)); app.add_handler(CommandHandler('pause',pause)); app.add_handler(CommandHandler('resume',resume)); app.add_handler(CommandHandler('interval',interval)); app.add_handler(CommandHandler('stats',stats)); app.add_handler(CommandHandler('favorites',favorites_list)); app.add_handler(CommandHandler('ai',ai_command)); app.add_handler(CommandHandler('upload',upload_prompt)); app.add_handler(CommandHandler('import_confirm',import_confirm)); app.add_handler(CommandHandler('import_cancel',import_cancel))

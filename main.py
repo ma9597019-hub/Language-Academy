@@ -85,6 +85,14 @@ def get_word_by_id(uid,wid):
 def get_favorite_words(uid):
     with db() as c: return c.execute('SELECT w.* FROM words w JOIN favorites f ON f.word_id=w.id WHERE f.user_id=? ORDER BY w.id',(uid,)).fetchall()
 
+def friendly_ai_error(msg):
+    m=str(msg)
+    if 'HTTP 402' in m or 'Insufficient Balance' in m: return 'رصيد حساب DeepSeek غير كافٍ (402). اشحن الرصيد من platform.deepseek.com ثم أعد المحاولة.'
+    if 'HTTP 401' in m: return 'مفتاح DeepSeek API غير صحيح أو منتهي (401). راجع DEEPSEEK_API_KEY.'
+    if 'HTTP 429' in m: return 'عدد طلبات DeepSeek كبير جدًا (429). حاول بعد قليل.'
+    return m
+
+
 async def call_deepseek(messages,max_tokens=4000,json_mode=False):
     if not DEEPSEEK_API_KEY:
         raise RuntimeError('DEEPSEEK_API_KEY غير موجود في Railway Variables')
@@ -131,7 +139,7 @@ async def explain_with_ai(update,context,item,question=None):
     except Exception as exc:
         log.exception('DeepSeek request failed')
         detail=str(exc).replace(DEEPSEEK_API_KEY,'[API KEY]')[:500]
-        await update.effective_message.reply_text('تعذر الحصول على شرح AI. سبب المشكلة:\n'+html.escape(detail))
+        await update.effective_message.reply_text('تعذر الحصول على شرح AI. سبب المشكلة:\n'+friendly_ai_error(detail))
 
 async def send_audio_for_item(bot,chat_id,item,kind):
     path=None
@@ -1058,8 +1066,10 @@ async def ai_extract(lines, rep):
                 good = [e for e in (ground_item(it, chunk) for it in items) if e]
                 return good
             except Exception as exc:
-                last = exc; await asyncio.sleep(1.5 * (attempt + 1))
-        msg = str(last).replace(DEEPSEEK_API_KEY, '[API KEY]')[:220] if DEEPSEEK_API_KEY else str(last)[:220]
+                last = exc
+                if any(c in str(exc) for c in ('HTTP 401', 'HTTP 402')): break      # retrying cannot help
+                await asyncio.sleep(1.5 * (attempt + 1))
+        msg = friendly_ai_error(str(last).replace(DEEPSEEK_API_KEY, '[API KEY]'))[:260] if DEEPSEEK_API_KEY else str(last)[:220]
         rep.ai_errors.append(f'الجزء {idx}: {msg}'); return []
     rep.ai_chunks = len(chunks)
     for r in await asyncio.gather(*[one(i + 1, c) for i, c in enumerate(chunks)]): results.extend(r)

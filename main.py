@@ -1,4 +1,6 @@
-import os, sqlite3, asyncio, tempfile, logging, html, re, csv, json, urllib.request, random
+import os, sqlite3, asyncio, tempfile, logging, html, re, csv, json, urllib.request, urllib.error, random
+import io, uuid, codecs, unicodedata
+from collections import Counter
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import edge_tts
@@ -12,7 +14,7 @@ DEEPSEEK_API_KEY=os.getenv('DEEPSEEK_API_KEY','').strip(); DEEPSEEK_MODEL=os.get
 DEEPSEEK_BASE_URL=os.getenv('DEEPSEEK_BASE_URL','https://api.deepseek.com/chat/completions').strip()
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s'); log=logging.getLogger(__name__)
 WORD,MEANING,EXAMPLE,TRANSLATION=range(4)
-SUPPORTED_EXTENSIONS={'.pdf','.csv','.xlsx','.txt','.docx','.json','.html','.htm'}
+SUPPORTED_EXTENSIONS={'.pdf','.csv','.tsv','.xlsx','.xlsm','.txt','.docx','.json','.html','.htm'}
 MENU=ReplyKeyboardMarkup([[KeyboardButton('➕ إضافة كلمة'),KeyboardButton('📚 كلماتي')],[KeyboardButton('▶️ أرسل كلمة الآن'),KeyboardButton('⏸ إيقاف'),KeyboardButton('▶️ استكمال')],[KeyboardButton('⏱ تغيير المدة'),KeyboardButton('📊 إحصائياتي')],[KeyboardButton('🤖 اسأل المدرس AI'),KeyboardButton('⭐ كلماتي المحفوظة')]],resize_keyboard=True)
 MENU_REGEX=r'^(?:➕ إضافة كلمة|📚 كلماتي|▶️ أرسل كلمة الآن|⏸ إيقاف|▶️ استكمال|⏱ تغيير المدة|📊 إحصائياتي|🤖 اسأل المدرس AI|⭐ كلماتي المحفوظة)$'
 MENU_FILTER=filters.Regex(MENU_REGEX)
@@ -25,6 +27,8 @@ def init_db():
         c.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, interval_min INTEGER NOT NULL DEFAULT 15, active INTEGER NOT NULL DEFAULT 1, next_at TEXT, cursor INTEGER NOT NULL DEFAULT 0)')
         c.execute('CREATE TABLE IF NOT EXISTS words (id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,word TEXT NOT NULL,meaning TEXT NOT NULL,example TEXT NOT NULL,translation TEXT NOT NULL,created_at TEXT NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS favorites (user_id INTEGER NOT NULL,word_id INTEGER NOT NULL,PRIMARY KEY(user_id,word_id))')
+        cols={r[1] for r in c.execute('PRAGMA table_info(words)')}
+        if 'import_batch' not in cols: c.execute('ALTER TABLE words ADD COLUMN import_batch TEXT')
 
 def ensure_user(uid):
     due=(datetime.now(timezone.utc)+timedelta(minutes=DEFAULT_INTERVAL)).isoformat()
@@ -81,15 +85,16 @@ def get_word_by_id(uid,wid):
 def get_favorite_words(uid):
     with db() as c: return c.execute('SELECT w.* FROM words w JOIN favorites f ON f.word_id=w.id WHERE f.user_id=? ORDER BY w.id',(uid,)).fetchall()
 
-async def call_deepseek(messages):
+async def call_deepseek(messages,max_tokens=4000,json_mode=False):
     if not DEEPSEEK_API_KEY:
         raise RuntimeError('DEEPSEEK_API_KEY غير موجود في Railway Variables')
     payload=json.dumps({
         'model':DEEPSEEK_MODEL,
         'messages':messages,
         'temperature':0.1,
-        'max_tokens':4000,
-        'thinking':{'type':'disabled'}
+        'max_tokens':max_tokens,
+        'thinking':{'type':'disabled'},
+        **({'response_format':{'type':'json_object'}} if json_mode else {})
     }, ensure_ascii=False).encode('utf-8')
     req=urllib.request.Request(
         DEEPSEEK_BASE_URL, data=payload,
@@ -98,7 +103,7 @@ async def call_deepseek(messages):
     )
     def request():
         try:
-            with urllib.request.urlopen(req,timeout=75) as response:
+            with urllib.request.urlopen(req,timeout=120) as response:
                 body=response.read().decode('utf-8','replace')
         except urllib.error.HTTPError as exc:
             detail=exc.read().decode('utf-8','replace')[:1200]
@@ -229,208 +234,998 @@ async def ask_ai_menu(update:Update,context:ContextTypes.DEFAULT_TYPE):
     context.user_data['awaiting_ai_question']=True; await update.effective_message.reply_text('اكتب الكلمة الموجودة في مكتبتك وسؤالك عنها في رسالة واحدة.')
 async def ai_command(update:Update,context:ContextTypes.DEFAULT_TYPE): await ask_ai_menu(update,context)
 
-# Universal file importer: extract raw text first, then use AI to understand any layout.
-def clean_cell(v):
-    if v is None: return ''
-    return re.sub(r'\s+',' ',str(v)).strip()
+# =====================================================================
+# Smart vocabulary importer (German word + Arabic meaning [+ example])
+# Pipeline: read file -> structured rows -> header/column/script analysis
+#           -> validation -> optional AI fallback (grounded) -> SQLite
+# =====================================================================
+IMPORT_MAX_BYTES = int(os.getenv('IMPORT_MAX_MB', '15')) * 1024 * 1024
+OCR_LANGS = os.getenv('OCR_LANGS', 'deu+ara+eng')
+OCR_MAX_PAGES = int(os.getenv('OCR_MAX_PAGES', '60'))
+OCR_DPI = int(os.getenv('OCR_DPI', '300'))
+AI_CHUNK_CHARS = int(os.getenv('AI_CHUNK_CHARS', '3200'))
+AI_MAX_CHUNKS = int(os.getenv('AI_MAX_CHUNKS', '40'))
+AI_CONCURRENCY = 3
+WORD_MAX_TOKENS = 8
+MAX_ROWS_PER_UNIT = 50000
 
-def _read_file_as_text(path, ext):
-    ext=ext.lower(); p=Path(path)
-    if ext == '.txt':
-        return p.read_text(encoding='utf-8-sig', errors='replace')
-    if ext == '.csv':
-        raw=p.read_text(encoding='utf-8-sig', errors='replace')
-        try: rows=list(csv.reader(raw.splitlines(), csv.Sniffer().sniff(raw[:8000], delimiters=',;\t|')))
-        except csv.Error: rows=list(csv.reader(raw.splitlines()))
-        return '\n'.join(' | '.join(clean_cell(x) for x in row) for row in rows)
-    if ext == '.xlsx':
-        from openpyxl import load_workbook
-        wb=load_workbook(path, read_only=True, data_only=True)
-        try:
-            chunks=[]
-            for ws in wb.worksheets:
-                chunks.append(f'\n[ورقة: {ws.title}]')
-                for row in ws.iter_rows(values_only=True):
-                    vals=[clean_cell(x) for x in row]
-                    if any(vals): chunks.append(' | '.join(vals))
-            return '\n'.join(chunks)
-        finally: wb.close()
-    if ext == '.docx':
-        from docx import Document
-        doc=Document(path); chunks=[]
-        chunks.extend(x.text for x in doc.paragraphs if x.text.strip())
-        for ti, table in enumerate(doc.tables, 1):
-            chunks.append(f'\n[جدول {ti}]')
-            for row in table.rows:
-                vals=[clean_cell(c.text) for c in row.cells]
-                if any(vals): chunks.append(' | '.join(vals))
-        return '\n'.join(chunks)
-    if ext == '.pdf':
-        import fitz
-        doc=fitz.open(path); pages=[]
-        try:
-            for page in doc:
-                txt=page.get_text('text').strip()
-                # OCR only when the page has little/no selectable text.
-                if len(re.sub(r'\s+','',txt)) < 35 or (page.get_images(full=True) and len(txt) < 600):
-                    try:
-                        import pytesseract
-                        from PIL import Image
-                        import io
-                        pix=page.get_pixmap(matrix=fitz.Matrix(2,2), alpha=False)
-                        img=Image.open(io.BytesIO(pix.tobytes('png')))
-                        ocr=pytesseract.image_to_string(img, lang='deu+ara+eng')
-                        if len(ocr.strip()) > len(txt): txt=ocr
-                    except Exception as exc:
-                        log.warning('PDF OCR unavailable/failed: %s', exc)
-                pages.append(txt)
-        finally: doc.close()
-        return '\n'.join(pages)
-    if ext in ('.html','.htm'):
-        from bs4 import BeautifulSoup
-        soup=BeautifulSoup(p.read_text(encoding='utf-8', errors='replace'),'html.parser')
-        for tag in soup(['script','style','noscript']): tag.decompose()
-        return soup.get_text('\n', strip=True)
-    if ext == '.json':
-        data=json.loads(p.read_text(encoding='utf-8-sig', errors='replace'))
-        return json.dumps(data, ensure_ascii=False, indent=2)
-    raise ValueError('صيغة غير مدعومة. الصيغ: PDF وXLSX وCSV وTXT وDOCX وJSON وHTML')
+AR_LETTER_RE = re.compile(r'[\u0621-\u064a\u066e-\u06d3\u06fa-\u06ff\u0750-\u077f\u08a0-\u08ff]')
+LAT_LETTER_RE = re.compile(r'[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff\u1e9e]')
+INVISIBLE_RE = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\u00ad\u0640]')
+TOKEN_RE = re.compile(r"[^\W\d_]+(?:['\u2019\-][^\W\d_]+)*")
+EDGE_CHARS = " \t|;:=-\u2013\u2014\u060c,./\\\u2022*\u2192>\u2190<\u00b7~_#\"'\u201c\u201d\u201e\u00ab\u00bb`"
 
-def _json_from_ai(answer):
-    answer=re.sub(r'^```(?:json)?\s*|\s*```$', '', answer.strip(), flags=re.I)
-    try: return json.loads(answer)
-    except json.JSONDecodeError:
-        match=re.search(r'\[\s*\{.*\}\s*\]', answer, flags=re.S)
-        if match: return json.loads(match.group(0))
-        match=re.search(r'\{.*\}', answer, flags=re.S)
-        if match: return json.loads(match.group(0))
-        raise
+GERMAN_ARTICLES = {'der', 'die', 'das', 'ein', 'eine', 'einen', 'einem', 'einer', 'dem', 'den', 'des'}
+GERMAN_COMMON = {'ich', 'du', 'er', 'sie', 'es', 'wir', 'ihr', 'nicht', 'und', 'ist', 'sind', 'mit', 'von', 'zu', 'zum', 'zur', 'auf', 'aus', 'bei', 'nach', 'für', 'fuer', 'über', 'ueber', 'im', 'am', 'um', 'wie', 'wo', 'wer', 'kein', 'keine', 'haben', 'sein', 'werden', 'auch', 'noch', 'sehr', 'schon', 'mein', 'dein', 'unser', 'wenn', 'dass', 'oder', 'aber', 'man', 'mich', 'dich', 'sich', 'hier', 'dort', 'heute', 'morgen', 'gern', 'gut', 'was'}
+ENGLISH_COMMON = {'the', 'and', 'of', 'to', 'is', 'are', 'were', 'on', 'with', 'for', 'this', 'that', 'it', 'be', 'have', 'has', 'you', 'your', 'my', 'we', 'they', 'he', 'she', 'from', 'what', 'where', 'who', 'how', 'not', 'at', 'by', 'or', 'a', 'i', 'do', 'does', 'would', 'could', 'can'}
 
-def _normalize_ai_items(data):
-    if isinstance(data, dict): data=data.get('words', data.get('items', data.get('data', [])))
-    out=[]
-    if not isinstance(data, list): return out
-    for obj in data:
-        if isinstance(obj, (list,tuple)) and len(obj)>=2:
-            obj={'word':obj[0], 'meaning':obj[1], 'example':obj[2] if len(obj)>2 else '', 'translation':obj[3] if len(obj)>3 else ''}
-        if not isinstance(obj,dict): continue
-        low={normalize_key(k):v for k,v in obj.items()}
-        word=clean_cell(low.get('word', low.get('german', low.get('deutsch', low.get('الكلمه','')))))
-        meaning=clean_cell(low.get('meaning', low.get('arabic', low.get('bedeutung', low.get('المعنى','')))))
-        example=clean_cell(low.get('example', low.get('beispiel', low.get('المثال',''))))
-        translation=clean_cell(low.get('translation', low.get('ترجمه المثال','')))
-        # A vocabulary item must contain a German expression and a meaning.
-        if word and meaning and re.search(r'[A-Za-zÄÖÜäöüß]', word):
-            out.append({'word':word.strip(' \t-–:;'), 'meaning':meaning, 'example':example or '—', 'translation':translation or 'غير متوفرة في الملف'})
-    return out
+
+def tidy(value):
+    """Normalize any cell/text: NFKC (also folds Arabic presentation forms), drop invisible marks."""
+    if value is None:
+        return ''
+    s = unicodedata.normalize('NFKC', str(value))
+    s = INVISIBLE_RE.sub('', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+clean_cell = tidy
+
+
+def ar_count(s): return len(AR_LETTER_RE.findall(s))
+def lat_count(s): return len(LAT_LETTER_RE.findall(s))
+def has_ar(s): return bool(AR_LETTER_RE.search(s))
+def has_lat(s): return bool(LAT_LETTER_RE.search(s))
+def tokens(s): return TOKEN_RE.findall(s)
+def ntok(s): return len(tokens(s))
+
+
+def script_kind(s):
+    a, l = ar_count(s), lat_count(s)
+    if not a and not l: return None
+    if a and not l: return 'A'
+    if l and not a: return 'L'
+    return 'M'
+
 
 def normalize_key(value):
-    value=str(value).casefold().strip()
-    value=value.replace('ä','ae').replace('ö','oe').replace('ü','ue').replace('ß','ss')
-    value=re.sub(r'[ًٌٍَُِّْـ]','',value)
-    value=value.replace('أ','ا').replace('إ','ا').replace('آ','ا').replace('ة','ه').replace('ى','ي')
-    return re.sub(r'[^a-z0-9\u0600-\u06ff]+','',value)
+    value = str(value).casefold().strip()
+    value = value.replace('ä', 'ae').replace('ö', 'oe').replace('ü', 'ue').replace('ß', 'ss')
+    value = re.sub(r'[\u064b-\u065f\u0670\u0640]', '', value)
+    value = value.replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا').replace('ة', 'ه').replace('ى', 'ي')
+    return re.sub(r'[^a-z0-9\u0600-\u06ff]+', '', value)
 
-def _simple_line_extract(raw):
-    """Offline fallback for common German/Arabic pairs in loosely formatted text."""
-    out=[]
-    for line in raw.splitlines():
-        line=clean_cell(line)
-        if not line or len(line)>700: continue
-        # Split table cells and common separators without requiring header names.
-        parts=[clean_cell(x) for x in re.split(r'\s*(?:\||\t|;|\s+[—–-]\s+|\s*:\s*)\s*',line, maxsplit=5) if clean_cell(x)]
-        de=next((x for x in parts if re.search(r'[A-Za-zÄÖÜäöüß]',x) and not re.search(r'[\u0600-\u06ff]',x)), '')
-        ar=next((x for x in parts if re.search(r'[\u0600-\u06ff]',x)), '')
-        if de and ar and len(de)<=120 and len(ar)<=220:
-            # Keep the German phrase only, not a whole mixed explanatory sentence.
-            de=re.sub(r'\s*\([^)]*\)\s*',' ',de).strip(' .,:;–—-')
-            if de:
-                out.append({'word':de,'meaning':ar,'example':'—','translation':'غير متوفرة في الملف'})
+
+def german_score(s):
+    toks = [t.casefold() for t in tokens(s)]
+    if not toks: return -5.0
+    sc = 0.0
+    if re.search(r'[äöüÄÖÜß]', s): sc += 3
+    if toks[0] in GERMAN_ARTICLES: sc += 2
+    sc += sum(1 for t in toks if t in GERMAN_COMMON)
+    sc -= 2 * sum(1 for t in toks if t in ENGLISH_COMMON)
+    if len(toks) == 1:
+        if s[:1].isupper(): sc += 1
+        if re.search(r'(ung|heit|keit|schaft|chen|lein|ismus|ität|en|ern)$', toks[0]): sc += 0.5
+    return sc
+
+
+def is_english_like(s):
+    toks = [t.casefold() for t in tokens(s)]
+    if not toks: return False
+    eng = sum(1 for t in toks if t in ENGLISH_COMMON)
+    if eng == len(toks): return True
+    return len(toks) >= 3 and eng >= 2 and german_score(s) <= 0
+
+
+def is_sentence(s):
+    n = ntok(s)
+    return n >= 4 or (n >= 3 and s.rstrip().endswith(('.', '!', '?', '؟')))
+
+
+SENT_EDGE_CHARS = EDGE_CHARS.replace('.', '')
+
+
+def strip_edges(t, chars=None):
+    chars = chars or EDGE_CHARS
+    prev = None
+    while prev != t:
+        prev = t
+        t = t.strip(chars)
+        if t.endswith(('(', '[', '{')): t = t[:-1]
+        if t.startswith((')', ']', '}')): t = t[1:]
+    return t
+
+
+_NUM_PREFIX = re.compile(r'^\s*(?:\d+\s*[\.\)\-\u2013:]\s*|[\u2022\-\*\u00b7\u25aa\u25ba\u25cf\u25cb]\s+)')
+
+
+def clean_word(w):
+    w = _NUM_PREFIX.sub('', tidy(w))
+    w = strip_edges(w)
+    return re.sub(r'[\s,.;:\u2013\u2014-]+$', '', w)
+
+
+def clean_sentence(x):
+    return strip_edges(_NUM_PREFIX.sub('', tidy(x)), SENT_EDGE_CHARS)
+
+
+def clean_meaning(m):
+    return strip_edges(_NUM_PREFIX.sub('', tidy(m)))
+
+
+# ---------- header recognition ----------
+def header_role(cell):
+    k = normalize_key(cell)
+    if not k or len(k) > 40 or ntok(cell) > 5: return None
+    has_ex = any(x in k for x in ('example', 'beispiel', 'satz', 'مثال', 'جمله'))
+    has_arab = 'arab' in k or 'عرب' in k
+    has_tr = any(x in k for x in ('translation', 'uebersetzung', 'ترجم', 'معني', 'meaning', 'bedeutung'))
+    has_de = any(x in k for x in ('german', 'deutsch', 'الماني', 'المانيه'))
+    has_word = any(x in k for x in ('word', 'wort', 'vokabel', 'كلم', 'مفرد', 'lemma', 'term'))
+    if has_ex: return 'translation' if (has_arab or has_tr) else 'example'
+    if has_arab or has_tr: return 'meaning'
+    if has_de or has_word: return 'word'
+    return None
+
+
+def detect_header(cells):
+    nonempty = [(i, c) for i, c in enumerate(cells) if c]
+    if len(nonempty) < 2: return None
+    mapping = {}
+    for i, c in nonempty:
+        role = header_role(c)
+        if role is None: return None            # every cell of a header row must be a header word
+        k = normalize_key(c)
+        if role == 'meaning' and k in ('translation', 'uebersetzung', 'ترجمه') and 'meaning' in mapping and 'translation' not in mapping:
+            role = 'translation'                 # second bare "Translation" = example translation
+        mapping.setdefault(role, i)
+    return mapping if len(mapping) >= 2 else None
+
+
+# ---------- script runs / entries ----------
+def split_script_runs(text):
+    runs, kind, buf = [], None, []
+    for ch in text:
+        k = 'A' if AR_LETTER_RE.match(ch) else ('L' if LAT_LETTER_RE.match(ch) else None)
+        if k is None:
+            if kind is not None: buf.append(ch)
+            continue
+        if kind is None or k == kind:
+            kind = k; buf.append(ch)
+        else:
+            runs.append((kind, ''.join(buf))); kind, buf = k, [ch]
+    if kind: runs.append((kind, ''.join(buf)))
+    out = []
+    for k, t in runs:
+        t = strip_edges(t, SENT_EDGE_CHARS)
+        if t: out.append((k, t))
     return out
 
-async def extract_upload_words_smart(path, ext):
-    raw=_read_file_as_text(path,ext)
-    if not raw or not raw.strip(): return []
-    # Ask AI even if a table parser could guess columns: source layouts vary widely.
-    ai_items=[]
-    if DEEPSEEK_API_KEY:
-        chunks=[raw[i:i+10000] for i in range(0,len(raw),10000)]
-        for chunk_no, chunk in enumerate(chunks,1):
-            prompt=(
-              'استخرج كل مفردات اللغة الألمانية الموجودة فعلًا في المحتوى، مهما كان التنسيق: '
-              'جدول، أعمدة بلا عناوين، قوائم، سطور، فقرات، نص مختلط أو بيانات JSON. '
-              'اربط كل كلمة/عبارة ألمانية بالمعنى العربي المقابل لها اعتمادًا على السياق. '
-              'إذا لم يوجد معنى عربي صريح لكن معنى الكلمة واضح، ترجمها للعربية ترجمة صحيحة. '
-              'استخرج الأمثلة الألمانية وترجمتها إن وُجدت، ولا تشترط وجود عناوين أعمدة. '
-              'تجاهل أرقام الصفحات والعناوين العامة والترويسات. لا تعتبر الكلمات الإنجليزية أو العربية كلمات ألمانية. '
-              'لا تنشئ مفردات لا وجود لها في المصدر. أعد JSON صالحًا فقط بهذا الشكل: '
-              '[{"word":"...","meaning":"...","example":"...","translation":"..."}]. '
-              'إذا لم توجد أمثلة، اترك example وtranslation فارغين.\n\n'
-              f'الجزء {chunk_no}/{len(chunks)} من الملف:\n{chunk}'
-            )
-            try:
-                answer=await call_deepseek([
-                  {'role':'system','content':'أنت محرك استخراج مفردات ألمانية من مستندات غير منظمة. الدقة أهم من التخمين. أخرج JSON فقط.'},
-                  {'role':'user','content':prompt}
-                ])
-                ai_items.extend(_normalize_ai_items(_json_from_ai(answer)))
-            except Exception as exc:
-                log.exception('AI extraction failed for chunk %s: %s',chunk_no,exc)
-                # Continue other chunks; use local extraction if AI is unavailable.
-    # Local fallback ensures basic two-column/free-text files still work without API.
-    if not ai_items: ai_items=_simple_line_extract(raw)
-    unique=[]; seen=set()
-    for item in ai_items:
-        key=re.sub(r'\W+','',item['word'].casefold())
-        if key and key not in seen:
-            seen.add(key); unique.append(item)
-    return unique
 
-async def upload_prompt(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    context.user_data['awaiting_vocab_file']=True
-    await update.effective_message.reply_text('📂 ابعت ملف الكلمات الآن كمستند. الصيغ: PDF وXLSX وCSV وTXT وDOCX وJSON وHTML. هحاول أستخرج الكلمات والمعاني مهما كان ترتيبها أو شكلها باستخدام AI، مع OCR لملفات PDF المصورة.')
-async def file_upload(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    doc=update.message.document
-    if not doc: return
-    filename=(doc.file_name or '').strip(); ext=Path(filename).suffix.lower()
-    if ext not in SUPPORTED_EXTENSIONS: await update.message.reply_text('صيغة الملف غير مدعومة. أرسل PDF أو XLSX أو CSV أو TXT أو DOCX أو JSON أو HTML.'); return
-    if doc.file_size and doc.file_size>15*1024*1024: await update.message.reply_text('حجم الملف أكبر من 15 ميجابايت.'); return
-    fd,path=tempfile.mkstemp(suffix=ext); os.close(fd)
+def runs_from_cells(cells):
+    runs = []
+    for c in cells:
+        c = tidy(c)
+        if not c: continue
+        kind = script_kind(c)
+        if kind is None: continue
+        if kind == 'M': runs.extend(split_script_runs(c))
+        else: runs.append((kind, strip_edges(c, SENT_EDGE_CHARS)))
+    return [r for r in runs if r[1]]
+
+
+def _stem(word):
+    toks = [t for t in tokens(word) if t.casefold() not in GERMAN_ARTICLES]
+    main = (toks[-1] if toks else '').casefold()
+    return main[:4]
+
+
+def shares_stem(word, sentence):
+    st = _stem(word)
+    if len(st) < 3: return False
+    return any(t.casefold().startswith(st) for t in tokens(sentence))
+
+
+def entry_from_runs(runs):
+    L = [(i, t) for i, (k, t) in enumerate(runs) if k == 'L']
+    A = [(i, t) for i, (k, t) in enumerate(runs) if k == 'A']
+    if not L or not A: return None
+    short = [r for r in L if ntok(r[1]) <= WORD_MAX_TOKENS and (len(L) == 1 or not is_sentence(r[1]))]
+    if not short:
+        short = [min(L, key=lambda r: ntok(r[1]))]
+        if ntok(short[0][1]) > WORD_MAX_TOKENS + 2: return None
+    word = max(short, key=lambda r: (german_score(r[1]), -r[0]))
+    others = [r for r in L if r is not word]
+    example = None
+    cands = [r for r in others if ntok(r[1]) >= 3 and ntok(r[1]) > ntok(word[1])]
+    if cands: example = max(cands, key=lambda r: ntok(r[1]))
+    meaning = min(A, key=lambda a: (ntok(a[1]) >= 5 and len(A) > 1, abs(a[0] - word[0]), a[0]))
+    translation = None
+    rest = [a for a in A if a is not meaning]
+    if example and rest:
+        translation = min(rest, key=lambda a: abs(a[0] - example[0]))
+    return validate_entry(word[1], meaning[1], example[1] if example else '', translation[1] if translation else '')
+
+
+def entry_from_cells(cells):
+    return entry_from_runs(runs_from_cells(cells))
+
+
+def entry_from_mapping(cells, mapping):
+    def get(role):
+        i = mapping.get(role)
+        return cells[i] if i is not None and i < len(cells) else ''
+    w, m, e, t = get('word'), get('meaning'), get('example'), get('translation')
+    if has_ar(w) and not has_lat(w) and has_lat(m) and not has_ar(m): w, m = m, w
+    if ntok(m) >= 8: return None
+    return validate_entry(w, m, e, t)
+
+
+def infer_columns(rows):
+    rows = [r for r in rows if sum(1 for c in r if c) >= 2][:80]
+    if len(rows) < 1: return None
+    ncols = max(len(r) for r in rows)
+    stats = {}
+    for j in range(ncols):
+        cells = [r[j] for r in rows if j < len(r) and r[j]]
+        if len(cells) < max(1, 0.3 * len(rows)): continue
+        kinds = [script_kind(c) for c in cells]
+        n = len(cells)
+        stats[j] = {'a': kinds.count('A') / n, 'l': kinds.count('L') / n,
+                    'tok': sum(ntok(c) for c in cells) / n,
+                    'gs': sum(german_score(c) for c in cells) / n}
+    Lc = [j for j, s in stats.items() if s['l'] >= 0.6]
+    Ac = [j for j, s in stats.items() if s['a'] >= 0.6]
+    if not Lc or not Ac: return None
+    shortL = [j for j in Lc if stats[j]['tok'] < 2.6] or [min(Lc, key=lambda j: stats[j]['tok'])]
+    word = max(shortL, key=lambda j: (stats[j]['gs'], -j))
+    mapping = {'word': word}
+    longL = [j for j in Lc if j != word and stats[j]['tok'] >= 2.6]
+    if longL: mapping['example'] = longL[0]
+    shortA = [j for j in Ac if stats[j]['tok'] < 2.6] or [min(Ac, key=lambda j: stats[j]['tok'])]
+    meaning = min(shortA, key=lambda j: (abs(j - word), j))
+    mapping['meaning'] = meaning
+    restA = [j for j in Ac if j != meaning]
+    if 'example' in mapping and restA:
+        mapping['translation'] = min(restA, key=lambda j: abs(j - mapping['example']))
+    return mapping
+
+
+def validate_entry(word, meaning, example='', translation=''):
+    word = clean_word(word); meaning = clean_meaning(meaning)
+    example = clean_sentence(example); translation = clean_sentence(translation)
+    if not word or not meaning: return None
+    if has_ar(word) or lat_count(word) < 2: return None
+    if len(word) > 90 or ntok(word) > WORD_MAX_TOKENS + 2: return None
+    if re.search(r'https?://|www\.|@', word): return None
+    if ar_count(meaning) < 2 or ar_count(meaning) < lat_count(meaning) or len(meaning) > 250: return None
+    if header_role(word) == 'word' and header_role(meaning) == 'meaning': return None
+    if is_english_like(word): return None
+    if example and (has_ar(example) or not has_lat(example) or len(example) > 300): example = ''
+    if translation and (not has_ar(translation) or len(translation) > 300): translation = ''
+    if not example: translation = ''
+    return {'word': word, 'meaning': meaning, 'example': example or '—', 'translation': translation or '—'}
+
+
+# ---------- row / line processing ----------
+_DELIMS = ['\t', '|', ';', '=', '->', '→', ' - ', ' – ', ' — ', ':', ',']
+
+
+def parse_line(line):
+    """Parse one free-text line holding a German word and its Arabic meaning. Returns entry, 'HEADER' or None."""
+    line = tidy(line)
+    if not line or len(line) > 800: return None
+    for d in _DELIMS:
+        if d in line:
+            cells = [c.strip() for c in line.split(d)]
+            if detect_header(cells): return 'HEADER'
+            e = entry_from_cells(cells)
+            if e: return e
+    cells = [c for c in re.split(r'\s*(?:\.{2,}|\u2026|\s[-\u2013\u2014]\s|[|;=\u2192/\t])\s*', line) if c]
+    if len(cells) > 1:
+        e = entry_from_cells(cells)
+        if e: return e
+    return entry_from_runs(split_script_runs(line))
+
+
+class ImportReport:
+    def __init__(self, filename='', ext=''):
+        self.filename, self.ext = filename, ext
+        self.units_read = 0; self.units_summary = ''
+        self.ocr_pages = 0
+        self.rows_analyzed = 0; self.rows_empty = 0; self.rows_header = 0; self.rows_invalid = 0
+        self.extracted = 0; self.dup_in_file = 0; self.dup_in_db = 0; self.saved = 0
+        self.ai_used = False; self.ai_chunks = 0; self.ai_added = 0; self.ai_errors = []
+        self.notes = []; self.failure_reason = ''; self.batch = ''
+        self.leftover = []; self.arabic_rows = 0; self.has_arabic = False; self.has_latin = False; self.text_chars = 0
+
+
+def process_rows(rows, rep, out):
+    """rows: list of cell lists. Appends valid entries to `out`."""
+    n = len(rows); i = 0
+    mapping = None; block_map = None; block_end = 0; last = None; prev_multi = False
+
+    def nonempty_cells(r): return [c for c in r if c]
+
+    while i < n:
+        cells = rows[i]; ne = nonempty_cells(cells)
+        if not ne:
+            rep.rows_empty += 1; i += 1; continue
+        rep.rows_analyzed += 1
+        joined = ' '.join(ne)
+        if has_ar(joined): rep.arabic_rows += 1
+        hdr = detect_header(cells) if len(ne) >= 2 else None
+        if hdr:
+            mapping, block_map = hdr, None; rep.rows_header += 1; i += 1; continue
+        if len(ne) >= 2:
+            if mapping is None and block_end <= i:
+                j = i
+                while j < n and len(nonempty_cells(rows[j])) >= 2: j += 1
+                block_map = infer_columns(rows[i:min(j, i + 80)]); block_end = j
+            eff = mapping or block_map
+            e = entry_from_mapping(cells, eff) if eff else None
+            if not e: e = entry_from_cells(cells)
+            if e: out.append(e); last = e
+            else:
+                rep.rows_invalid += 1; rep.leftover.append(' | '.join(ne))
+            prev_multi = bool(e); i += 1; continue
+        # ---- single-cell line ----
+        line = ne[0]
+        was_multi, prev_multi = prev_multi, False
+        if script_kind(line) is None:
+            rep.rows_invalid += 1; i += 1; continue
+        e = parse_line(line)
+        if e == 'HEADER':
+            rep.rows_header += 1; i += 1; continue
+        if e:
+            out.append(e); last = e; i += 1; continue
+        kind = script_kind(line)
+        k = i + 1
+        while k < n and not nonempty_cells(rows[k]): k += 1
+        nxt = nonempty_cells(rows[k])[0] if (k < n and len(nonempty_cells(rows[k])) == 1) else None
+        nkind = script_kind(nxt) if nxt else None
+        if kind == 'L' and nkind == 'A':
+            word_l, ar_l = line, nxt
+        elif kind == 'A' and nkind == 'L':
+            word_l, ar_l = nxt, line
+        else:
+            # a lone line right under a table row = text that wrapped inside the cell above
+            if was_multi and last and kind == 'A' and last['translation'] != '—':
+                last['translation'] = clean_sentence(last['translation'] + ' ' + line); prev_multi = True; i += 1; continue
+            if was_multi and last and kind == 'L' and last['example'] != '—':
+                last['example'] = clean_sentence(last['example'] + ' ' + line); prev_multi = True; i += 1; continue
+            rep.rows_invalid += 1; rep.leftover.append(line); i += 1; continue
+        rep.rows_analyzed += 1; rep.rows_empty += (k - i - 1)
+        if has_ar(ar_l): rep.arabic_rows += 1
+        if last and last['example'] == '—' and is_sentence(word_l) and shares_stem(last['word'], word_l):
+            ex = validate_entry(last['word'], last['meaning'], word_l, ar_l)
+            if ex and ex['example'] != '—': last.update(example=ex['example'], translation=ex['translation'])
+        else:
+            e = validate_entry(word_l, ar_l)
+            if e: out.append(e); last = e
+            else: rep.rows_invalid += 2; rep.leftover.extend([word_l, ar_l])
+        i = k + 1
+
+
+# ---------- file readers ----------
+class DocData:
+    def __init__(self):
+        self.units = []      # {'label','rows'}
+        self.units_read = 0
+        self.summary = ''
+        self.notes = []
+        self.ocr_pages = 0
+
+
+def decode_bytes(raw):
+    if raw.startswith(codecs.BOM_UTF8): return raw.decode('utf-8-sig')
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)): return raw.decode('utf-16')
+    try: return raw.decode('utf-8')
+    except UnicodeDecodeError: pass
+    if b'\x00' in raw[:4000]:
+        for enc in ('utf-16-le', 'utf-16-be'):
+            try:
+                t = raw.decode(enc)
+                if has_lat(t) or has_ar(t): return t
+            except UnicodeDecodeError: pass
     try:
-        tg_file=await context.bot.get_file(doc.file_id); await tg_file.download_to_drive(path)
-        items=await extract_upload_words_smart(path,ext)
+        t = raw.decode('cp1256')
+        letters = sum(1 for ch in t if ch.isalpha())
+        if letters and ar_count(t) / letters >= 0.15: return t
+    except UnicodeDecodeError: pass
+    for enc in ('cp1252', 'latin-1'):
+        try: return raw.decode(enc)
+        except UnicodeDecodeError: pass
+    return raw.decode('utf-8', 'replace')
+
+
+def detect_delimiter(lines, candidates):
+    sample = [l for l in lines if l.strip()][:40]
+    if not sample: return None
+    best, best_score = None, 0
+    for idx, d in enumerate(candidates):
+        counts = [l.count(d) for l in sample]
+        nz = [c for c in counts if c > 0]
+        if len(nz) < max(1, 0.6 * len(sample)): continue
+        mode = Counter(nz).most_common(1)[0][0]
+        consistency = sum(1 for c in counts if c == mode) / len(counts)
+        if consistency < 0.6: continue
+        score = consistency * 100 + (len(candidates) - idx)
+        if score > best_score: best, best_score = d, score
+    return best
+
+
+def _delimited_rows(text, candidates):
+    d = detect_delimiter(text.splitlines(), candidates)
+    if not d: return [[tidy(l)] for l in text.splitlines()]
+    try:
+        csv.field_size_limit(10_000_000)
+        return [[tidy(c) for c in row] for row in csv.reader(io.StringIO(text), delimiter=d, skipinitialspace=True)]
+    except csv.Error:
+        return [[tidy(c) for c in l.split(d)] for l in text.splitlines()]
+
+
+def read_txt(path, ext):
+    text = decode_bytes(Path(path).read_bytes())
+    d = DocData(); d.units.append({'label': 'نص', 'rows': _delimited_rows(text, ['\t', '|', ';'])})
+    d.units_read = 1; d.summary = 'ملف نصي واحد'; return d
+
+
+def read_csv(path, ext):
+    text = decode_bytes(Path(path).read_bytes())
+    d = DocData(); d.units.append({'label': 'CSV', 'rows': _delimited_rows(text, ['\t', ';', '|', ','])})
+    d.units_read = 1; d.summary = 'ملف جدول واحد'; return d
+
+
+def read_xlsx(path, ext):
+    from openpyxl import load_workbook
+    d = DocData()
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        for ws in wb.worksheets:
+            try: ws.reset_dimensions()    # some generators write a wrong <dimension>; read_only would see 1 cell
+            except Exception: pass
+            rows = []
+            for row in ws.iter_rows(values_only=True):
+                rows.append([tidy(c) for c in row])
+                if len(rows) >= MAX_ROWS_PER_UNIT: break
+            d.units.append({'label': ws.title, 'rows': rows})
+    finally:
+        wb.close()
+    d.units_read = len(d.units); d.summary = f'{d.units_read} ورقة (Sheet)'
+    return d
+
+
+def read_docx(path, ext):
+    from docx import Document
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+    doc = Document(path); d = DocData(); lines = []; tables = 0; paras = 0
+
+    def flush():
+        nonlocal lines
+        if lines: d.units.append({'label': 'نص', 'rows': lines}); lines = []
+    for child in doc.element.body.iterchildren():
+        tag = child.tag.rsplit('}', 1)[-1]
+        if tag == 'p':
+            text = Paragraph(child, doc).text
+            for ln in text.split('\n'):
+                ln = tidy(ln)
+                if ln: lines.append([ln]); paras += 1
+        elif tag == 'tbl':
+            flush(); tables += 1
+            rows = []
+            for row in Table(child, doc).rows:
+                seen, cells = set(), []
+                for c in row.cells:
+                    if id(c._tc) in seen: continue
+                    seen.add(id(c._tc)); cells.append(tidy(c.text))
+                rows.append(cells)
+            d.units.append({'label': f'جدول {tables}', 'rows': rows})
+    flush()
+    d.units_read = len(d.units); d.summary = f'{tables} جدول و{paras} فقرة'
+    return d
+
+
+def read_html(path, ext):
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(decode_bytes(Path(path).read_bytes()), 'html.parser')
+    for tag in soup(['script', 'style', 'noscript']): tag.decompose()
+    d = DocData(); tcount = 0
+    for table in [t for t in soup.find_all('table') if not t.find_parent('table')]:
+        rows = []
+        for tr in table.find_all('tr'):
+            rows.append([tidy(td.get_text(' ', strip=True)) for td in tr.find_all(['td', 'th'])])
+        tcount += 1; d.units.append({'label': f'جدول {tcount}', 'rows': rows}); table.decompose()
+    lines = [[tidy(l)] for l in soup.get_text('\n').split('\n') if tidy(l)]
+    if lines: d.units.append({'label': 'نص', 'rows': lines})
+    d.units_read = len(d.units); d.summary = f'{tcount} جدول + نص الصفحة'
+    return d
+
+
+def _json_to_rows(data):
+    if isinstance(data, dict):
+        for key in ('words', 'items', 'data', 'vocabulary', 'vocab', 'entries', 'list'):
+            if key in data and isinstance(data[key], (list, dict)): return _json_to_rows(data[key])
+        vals = list(data.values())
+        if vals and all(isinstance(v, (str, int, float)) for v in vals):
+            return [[tidy(k), tidy(v)] for k, v in data.items()]
+        if vals and all(isinstance(v, dict) for v in vals):
+            keys = []
+            for v in vals:
+                for k in v:
+                    if k not in keys: keys.append(k)
+            return [['word'] + keys] + [[tidy(k)] + [tidy(v.get(x, '')) for x in keys] for k, v in data.items()]
+        if vals and all(isinstance(v, list) for v in vals):
+            return [[tidy(k), ' ، '.join(tidy(x) for x in v)] for k, v in data.items()]
+    if isinstance(data, list):
+        if data and all(isinstance(x, dict) for x in data):
+            keys = []
+            for x in data:
+                for k in x:
+                    if k not in keys: keys.append(k)
+            return [[tidy(k) for k in keys]] + [[tidy(x.get(k, '')) if not isinstance(x.get(k), (list, dict)) else '' for k in keys] for x in data]
+        if data and all(isinstance(x, (list, tuple)) for x in data):
+            return [[tidy(c) for c in x] for x in data]
+        if data and all(isinstance(x, str) for x in data):
+            return [[tidy(x)] for x in data]
+    return None
+
+
+def read_json(path, ext):
+    text = decode_bytes(Path(path).read_bytes()); d = DocData()
+    try: rows = _json_to_rows(json.loads(text))
+    except json.JSONDecodeError:
+        rows = None; d.notes.append('JSON غير صالح؛ تمت قراءته كنص عادي.')
+    if rows is None:
+        rows = [[tidy(l)] for l in re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', text)] if text.lstrip()[:1] in '[{' else [[tidy(l)] for l in text.splitlines()]
+    d.units.append({'label': 'JSON', 'rows': rows}); d.units_read = 1; d.summary = 'ملف JSON واحد'; return d
+
+
+def _import_pymupdf():
+    try:
+        import pymupdf as fitz_mod
+    except ImportError:
+        import fitz as fitz_mod
+    return fitz_mod
+
+
+def detect_reversed_arabic(words):
+    """True when Arabic words come out of the PDF in visual (reversed) character order."""
+    logical = rev = 0
+    for w in words:
+        if len(w) < 2: continue
+        if w[-1] in 'ةى': logical += 1
+        if w[0] in 'ةى': rev += 1
+        if len(w) > 3 and w.startswith('ال'): logical += 1
+        if len(w) > 3 and w.endswith('لا') and not w.startswith('ال'): rev += 1
+        if len(w) > 3 and w.startswith('لل'): logical += 1
+        if len(w) > 3 and w.endswith('لل'): rev += 1
+    return rev > logical
+
+
+def _box_kind(b): return script_kind(b['text'])
+
+
+def rows_from_boxes(boxes, reverse_ar=False):
+    """Rebuild table rows/cells from word boxes (works for text PDFs and OCR output)."""
+    boxes = [b for b in boxes if b['text']]
+    if not boxes: return []
+    hs = sorted(b['y1'] - b['y0'] for b in boxes); med_h = hs[len(hs) // 2] or 10.0
+    boxes.sort(key=lambda b: (b['y0'] + b['y1']) / 2)
+    lines = []
+    for b in boxes:
+        yc = (b['y0'] + b['y1']) / 2
+        if lines and abs(yc - lines[-1]['yc']) <= 0.65 * med_h:
+            lines[-1]['b'].append(b); lines[-1]['yc'] = sum((x['y0'] + x['y1']) / 2 for x in lines[-1]['b']) / len(lines[-1]['b'])
+        else: lines.append({'yc': yc, 'b': [b]})
+    rows = []
+    for line in lines:
+        ws = sorted(line['b'], key=lambda b: b['x0'])
+        groups = [[ws[0]]]
+        for prev, b in zip(ws, ws[1:]):
+            gap = b['x0'] - prev['x1']; kp, kb = _box_kind(prev), _box_kind(b)
+            if gap > 0.8 * med_h or (kp and kb and kp != kb and gap > 0.3 * med_h): groups.append([b])
+            else: groups[-1].append(b)
+        cells = []
+        for g in groups:
+            joined = ' '.join(b['text'] for b in g)
+            if ar_count(joined) > lat_count(joined):
+                body = [b for b in sorted(g, key=lambda b: -b['x1']) if has_ar(b['text']) or lat_count(b['text']) or any(ch.isdigit() for ch in b['text'])]
+                punct = [b['text'] for b in g if b not in body]      # lone ".", "!", "؟": visually detached, logically last
+                texts = [(b['text'][::-1] if (reverse_ar and has_ar(b['text'])) else b['text']) for b in body]
+                cells.append(tidy(' '.join(texts) + ''.join(punct))); continue
+            texts = [b['text'] for b in g]
+            cells.append(tidy(' '.join(texts)))
+        rows.append(cells)
+    return rows
+
+
+def _ocr_lang():
+    import pytesseract
+    have = set(pytesseract.get_languages(config=''))
+    want = [l for l in OCR_LANGS.split('+') if l in have]
+    missing = [l for l in OCR_LANGS.split('+') if l not in have]
+    return '+'.join(want), missing
+
+
+def _ocr_pass(img, lang):
+    import pytesseract
+    boxes = []
+    for psm in (6, 11):
+        data = pytesseract.image_to_data(img, lang=lang, config=f'--psm {psm}', output_type=pytesseract.Output.DICT)
+        boxes = []
+        for i, t in enumerate(data['text']):
+            t = tidy(t)
+            if not t: continue
+            try: conf = float(data['conf'][i])
+            except (TypeError, ValueError): conf = -1
+            if conf < 0: continue
+            x, y, w, h = data['left'][i], data['top'][i], data['width'][i], data['height'][i]
+            boxes.append({'x0': x, 'y0': y, 'x1': x + w, 'y1': y + h, 'text': t, 'conf': conf})
+        if len(boxes) >= 3: break
+    return boxes
+
+
+def _merge_ocr_boxes(cands):
+    """When the Arabic and Latin passes both claim the same pixels, keep the more confident reading."""
+    kept = []
+    for b in sorted(cands, key=lambda b: -b.get('conf', 0)):
+        clash = False
+        for k in kept:
+            ox = min(b['x1'], k['x1']) - max(b['x0'], k['x0']); oy = min(b['y1'], k['y1']) - max(b['y0'], k['y0'])
+            if ox > 0 and oy > 0 and ox * oy > 0.3 * min((b['x1'] - b['x0']) * (b['y1'] - b['y0']), (k['x1'] - k['x0']) * (k['y1'] - k['y0'])):
+                clash = True; break
+        if not clash: kept.append(b)
+    return kept
+
+
+def _ocr_boxes(page, lang):
+    """OCR one page. Arabic and Latin are recognised in separate passes (mixed-language models confuse both)."""
+    from PIL import Image, ImageOps
+    dpi = OCR_DPI; rect = page.rect
+    while (rect.width / 72 * dpi) * (rect.height / 72 * dpi) > 28_000_000 and dpi > 120: dpi -= 40
+    pix = page.get_pixmap(dpi=dpi, alpha=False)
+    img = ImageOps.autocontrast(ImageOps.grayscale(Image.frombytes('RGB', (pix.width, pix.height), pix.samples)))
+    langs = lang.split('+'); latin = [l for l in langs if l != 'ara']
+    if 'ara' in langs and latin:
+        ar_boxes = [b for b in _ocr_pass(img, 'ara') if has_ar(b['text'])]
+        lat_boxes = [b for b in _ocr_pass(img, '+'.join(latin)) if not has_ar(b['text']) and (lat_count(b['text']) or any(c.isdigit() for c in b['text']))]
+        return _merge_ocr_boxes(ar_boxes + lat_boxes)
+    return _ocr_pass(img, lang)
+
+
+def _text_layer_usable(words):
+    text = ' '.join(w['text'] for w in words)
+    letters = ar_count(text) + lat_count(text)
+    garbage = len(re.findall(r'[\ue000-\uf8ff\ufffd]', text)) + text.count('(cid:')
+    return letters >= 12 and garbage <= 0.25 * (letters + garbage)
+
+
+def read_pdf(path, ext):
+    fitz = _import_pymupdf(); d = DocData()
+    doc = fitz.open(path)
+    try:
+        if getattr(doc, 'needs_pass', False): raise ValueError('ملف PDF محمي بكلمة مرور.')
+        pages = []; ocr_lang = None; ocr_ready = None; ocr_budget = OCR_MAX_PAGES; skipped_ocr = 0
+        for pno, page in enumerate(doc):
+            words = []
+            for w in page.get_text('words'):
+                t = tidy(w[4])
+                if t: words.append({'x0': w[0], 'y0': w[1], 'x1': w[2], 'y1': w[3], 'text': t})
+            usable = _text_layer_usable(words)
+            has_img = bool(page.get_images(full=True))
+            need_ocr = (not usable) or (has_img and not any(has_ar(w['text']) for w in words))
+            use_ocr = False; boxes = words
+            if need_ocr:
+                if ocr_ready is None:
+                    try:
+                        ocr_lang, missing = _ocr_lang(); ocr_ready = bool(ocr_lang)
+                        if missing: d.notes.append('حزم OCR الناقصة: ' + ', '.join(missing))
+                        if not ocr_ready: d.notes.append('لا توجد حزم لغات Tesseract (deu/ara/eng).')
+                    except Exception as exc:
+                        ocr_ready = False; d.notes.append(f'OCR غير متاح (Tesseract غير مثبت؟): {type(exc).__name__}')
+                if ocr_ready and ocr_budget > 0:
+                    ocr_budget -= 1
+                    try:
+                        ob = _ocr_boxes(page, ocr_lang)
+                        otext = ' '.join(b['text'] for b in ob)
+                        if (not usable and ob) or ar_count(otext) > ar_count(' '.join(w['text'] for w in words)):
+                            boxes, use_ocr = ob, True
+                    except Exception as exc:
+                        log.warning('OCR failed on page %s: %s', pno + 1, exc); d.notes.append(f'فشل OCR في الصفحة {pno + 1}: {type(exc).__name__}')
+                elif ocr_ready: skipped_ocr += 1
+            pages.append((pno + 1, boxes, use_ocr))
+        if skipped_ocr: d.notes.append(f'تم تخطي OCR لـ {skipped_ocr} صفحة بسبب حد {OCR_MAX_PAGES} صفحة.')
+        text_ar = [w['text'] for _, bx, o in pages if not o for w in bx if has_ar(w['text'])]
+        ocr_ar = [w['text'] for _, bx, o in pages if o for w in bx if has_ar(w['text'])]
+        rev_text = detect_reversed_arabic(text_ar) if text_ar else False
+        rev_ocr = detect_reversed_arabic(ocr_ar) if ocr_ar else False
+        if rev_text or rev_ocr: d.notes.append('تم تصحيح اتجاه الحروف العربية تلقائيًا.')
+        for pno, boxes, use_ocr in pages:
+            d.units.append({'label': f'صفحة {pno}', 'rows': rows_from_boxes(boxes, rev_ocr if use_ocr else rev_text)})
+            if use_ocr: d.ocr_pages += 1
+        d.units_read = len(pages)
+        d.summary = f'{len(pages)} صفحة' + (f' (منها {d.ocr_pages} بـ OCR)' if d.ocr_pages else '')
+    finally:
+        doc.close()
+    return d
+
+
+READERS = {'.txt': read_txt, '.csv': read_csv, '.tsv': read_csv, '.xlsx': read_xlsx, '.xlsm': read_xlsx,
+           '.docx': read_docx, '.pdf': read_pdf, '.json': read_json, '.html': read_html, '.htm': read_html}
+
+
+# ---------- AI fallback (grounded) ----------
+def _json_from_ai(answer):
+    answer = re.sub(r'^```(?:json)?\s*|\s*```$', '', answer.strip(), flags=re.I)
+    try: return json.loads(answer)
+    except json.JSONDecodeError: pass
+    # recover complete objects from truncated output
+    dec = json.JSONDecoder(); items = []; pos = 0
+    start = answer.find('[')
+    if start < 0: raise ValueError('no JSON array in AI answer')
+    pos = start + 1
+    while True:
+        m = re.search(r'\{', answer[pos:])
+        if not m: break
+        pos += m.start()
+        try: obj, end = dec.raw_decode(answer[pos:])
+        except json.JSONDecodeError: break
+        items.append(obj); pos += end
+    if not items: raise ValueError('AI answer is not valid JSON')
+    return items
+
+
+def _ai_items_from(data):
+    if isinstance(data, dict):
+        data = data.get('words', data.get('items', data.get('data', [])))
+    out = []
+    if not isinstance(data, list): return out
+    for obj in data:
+        if isinstance(obj, (list, tuple)) and len(obj) >= 2:
+            obj = dict(zip(('word', 'meaning', 'example', 'translation'), obj))
+        if not isinstance(obj, dict): continue
+        low = {normalize_key(k): v for k, v in obj.items()}
+        def g(*names):
+            for nme in names:
+                v = low.get(normalize_key(nme))
+                if v: return tidy(v)
+            return ''
+        out.append({'word': g('word', 'german', 'deutsch'), 'meaning': g('meaning', 'arabic', 'bedeutung'),
+                    'example': g('example', 'beispiel'), 'translation': g('translation', 'example_translation')})
+    return out
+
+
+def _tok_coverage(text, source_key):
+    toks = [normalize_key(t) for t in tokens(text)]; toks = [t for t in toks if t]
+    if not toks: return 0.0
+    return sum(1 for t in toks if t in source_key) / len(toks)
+
+
+def ground_item(item, chunk_text):
+    """Keep an AI item only if it is really present in the source chunk (no invented words)."""
+    src = normalize_key(tidy(chunk_text))
+    word = clean_word(item['word']); wk = normalize_key(word)
+    if len(wk) < 2: return None
+    if wk not in src:
+        stripped = ' '.join(t for i, t in enumerate(word.split()) if not (i == 0 and t.casefold() in GERMAN_ARTICLES))
+        sk = normalize_key(stripped)
+        if len(sk) >= 2 and sk in src: word = stripped
+        else: return None
+    if _tok_coverage(item['meaning'], src) < 0.6: return None
+    ex, tr = item['example'], item['translation']
+    if not ex or _tok_coverage(ex, src) < 0.7 or (tr and _tok_coverage(tr, src) < 0.6): ex = tr = ''
+    return validate_entry(word, item['meaning'], ex, tr)
+
+
+def make_chunks(lines, size=None):
+    size = size or AI_CHUNK_CHARS
+    chunks, cur, n = [], [], 0
+    for ln in lines:
+        while len(ln) > size: 
+            if cur: chunks.append('\n'.join(cur)); cur, n = [], 0
+            chunks.append(ln[:size]); ln = ln[size:]
+        if n + len(ln) + 1 > size and cur: chunks.append('\n'.join(cur)); cur, n = [], 0
+        cur.append(ln); n += len(ln) + 1
+    if cur: chunks.append('\n'.join(cur))
+    return chunks
+
+
+AI_SYSTEM = ('You extract German vocabulary from messy document text. Accuracy beats recall: copy strings EXACTLY as they appear in the text. '
+             'Never translate, invent, correct or add words, meanings or examples. Reply with JSON only.')
+
+
+async def ai_extract(lines, rep):
+    chunks = make_chunks(lines)
+    if len(chunks) > AI_MAX_CHUNKS:
+        rep.notes.append(f'تم تحليل أول {AI_MAX_CHUNKS} جزءًا فقط من {len(chunks)} بواسطة AI.'); chunks = chunks[:AI_MAX_CHUNKS]
+    sem = asyncio.Semaphore(AI_CONCURRENCY); results = []
+
+    async def one(idx, chunk):
+        prompt = ('Extract every German vocabulary entry that is explicitly present in the text below, together with its Arabic meaning, and '
+                  'the German example sentence and its Arabic translation when they are present. The layout may be a table, columns without headers, '
+                  'one pair per line, or German and Arabic on separate lines. Ignore headings, page numbers and column titles. '
+                  'If an example or translation is not in the text use an empty string. If the text has no German-Arabic vocabulary return {"words":[]}.\n'
+                  'Output format: {"words":[{"word":"...","meaning":"...","example":"...","translation":"..."}]}\n\nTEXT:\n' + chunk)
+        last = None
+        for attempt in range(2):
+            try:
+                async with sem:
+                    ans = await call_deepseek([{'role': 'system', 'content': AI_SYSTEM}, {'role': 'user', 'content': prompt}], max_tokens=6000, json_mode=True)
+                items = _ai_items_from(_json_from_ai(ans))
+                good = [e for e in (ground_item(it, chunk) for it in items) if e]
+                return good
+            except Exception as exc:
+                last = exc; await asyncio.sleep(1.5 * (attempt + 1))
+        msg = str(last).replace(DEEPSEEK_API_KEY, '[API KEY]')[:220] if DEEPSEEK_API_KEY else str(last)[:220]
+        rep.ai_errors.append(f'الجزء {idx}: {msg}'); return []
+    rep.ai_chunks = len(chunks)
+    for r in await asyncio.gather(*[one(i + 1, c) for i, c in enumerate(chunks)]): results.extend(r)
+    return results
+
+
+# ---------- orchestration ----------
+def _dedupe(entries, rep):
+    seen, out = set(), []
+    for e in entries:
+        k = normalize_key(e['word'])
+        if not k: continue
+        if k in seen: rep.dup_in_file += 1; continue
+        seen.add(k); out.append(e)
+    return out
+
+
+def analyze_document(doc, rep):
+    rep.units_read = doc.units_read; rep.units_summary = doc.summary; rep.ocr_pages = doc.ocr_pages; rep.notes.extend(doc.notes)
+    if doc.ocr_pages: rep.notes.append('تمت قراءة صفحات بـ OCR وقد يخطئ في الحروف العربية؛ راجع الكلمات المحفوظة.')
+    entries = []
+    for unit in doc.units:
+        rows = unit['rows'][:MAX_ROWS_PER_UNIT]
+        text = ' '.join(c for r in rows for c in r)
+        rep.text_chars += len(text)
+        if has_ar(text): rep.has_arabic = True
+        if has_lat(text): rep.has_latin = True
+        process_rows(rows, rep, entries)
+    return entries
+
+
+def explain_failure(rep):
+    if rep.text_chars == 0:
+        if rep.ext == '.pdf':
+            ocr = ' | '.join(n for n in rep.notes if 'OCR' in n or 'Tesseract' in n)
+            return 'لم أستطع قراءة أي نص من الـPDF (غالبًا ملف مصوّر).' + (f' {ocr}' if ocr else ' جرّب ملفًا أوضح أو تأكد من تثبيت Tesseract.')
+        return 'الملف فارغ أو لا يحتوي على نص قابل للقراءة.'
+    if not rep.has_arabic: return 'وجدت نصًا لكن بدون أي حروف عربية، فلا توجد معانٍ عربية لربطها بالكلمات.'
+    if not rep.has_latin: return 'وجدت نصًا عربيًا فقط بدون كلمات ألمانية.'
+    reason = 'وجدت نصًا ألمانيًا وعربيًا لكن لم أستطع ربط كل كلمة بمعناها بثقة.'
+    if rep.ai_errors: reason += ' فشل تحليل AI: ' + rep.ai_errors[0]
+    elif not DEEPSEEK_API_KEY: reason += ' تحليل AI غير مفعّل (DEEPSEEK_API_KEY غير موجود).'
+    else: reason += ' لم يجد AI مفردات موثوقة موجودة فعلًا في الملف.'
+    return reason
+
+
+def read_document(path, ext):
+    reader = READERS.get(ext.lower())
+    if not reader: raise ValueError('صيغة غير مدعومة. الصيغ: PDF وXLSX وCSV وTXT وDOCX وJSON وHTML')
+    return reader(path, ext.lower())
+
+
+async def smart_import(path, ext, filename=''):
+    """Returns (entries, report). Entries are deduplicated inside the file but NOT yet saved."""
+    rep = ImportReport(filename, ext.lower())
+    doc = await asyncio.to_thread(read_document, path, ext)
+    entries = await asyncio.to_thread(analyze_document, doc, rep)
+    need_ai = (not entries and rep.has_arabic and rep.has_latin) or (rep.arabic_rows >= 4 and len(entries) < 0.4 * rep.arabic_rows and rep.leftover)
+    if need_ai and DEEPSEEK_API_KEY:
+        rep.ai_used = True
+        lines = rep.leftover if entries else [' | '.join(c for c in r if c) for u in doc.units for r in u['rows'] if any(r)]
+        ai_entries = await ai_extract(lines, rep)
+        before = len(_dedupe(entries, ImportReport()))
+        entries = entries + ai_entries
+        rep.ai_added = max(0, len(_dedupe(entries, ImportReport())) - before)
+    rep.extracted = len(entries)
+    entries = _dedupe(entries, rep)
+    if not entries: rep.failure_reason = explain_failure(rep)
+    return entries, rep
+
+
+def save_import(uid, entries, rep):
+    """Insert entries in one transaction (skips words already in the user's library). Verifies by counting rows."""
+    ensure_user(uid); batch = uuid.uuid4().hex[:12]; now = datetime.now(timezone.utc).isoformat()
+    with db() as c:
+        existing = {normalize_key(r['word']) for r in c.execute('SELECT word FROM words WHERE user_id=?', (uid,))}
+        new = []
+        for e in entries:
+            if normalize_key(e['word']) in existing: rep.dup_in_db += 1; continue
+            existing.add(normalize_key(e['word'])); new.append(e)
+        before = c.execute('SELECT COUNT(*) FROM words WHERE user_id=?', (uid,)).fetchone()[0]
+        c.executemany('INSERT INTO words(user_id,word,meaning,example,translation,created_at,import_batch) VALUES(?,?,?,?,?,?,?)',
+                      [(uid, e['word'], e['meaning'], e['example'], e['translation'], now, batch) for e in new])
+        after = c.execute('SELECT COUNT(*) FROM words WHERE user_id=?', (uid,)).fetchone()[0]
+    rep.saved = after - before; rep.batch = batch
+    return rep.saved
+
+
+def undo_last_import(uid):
+    with db() as c:
+        row = c.execute('SELECT import_batch FROM words WHERE user_id=? AND import_batch IS NOT NULL ORDER BY id DESC LIMIT 1', (uid,)).fetchone()
+        if not row: return 0
+        ids = [r['id'] for r in c.execute('SELECT id FROM words WHERE user_id=? AND import_batch=?', (uid, row['import_batch']))]
+        c.executemany('DELETE FROM favorites WHERE word_id=?', [(i,) for i in ids])
+        c.execute('DELETE FROM words WHERE user_id=? AND import_batch=?', (uid, row['import_batch']))
+    update_user(uid, cursor=0)
+    return len(ids)
+
+
+def format_report(rep, saved_entries=()):
+    ignored = rep.rows_header + rep.rows_empty + rep.rows_invalid
+    lines = [f'📄 <b>{html.escape(rep.filename or "الملف")}</b>', '━━━━━━━━━━━━━━',
+             f'📑 المقروء: {html.escape(rep.units_summary or str(rep.units_read))}',
+             f'🔎 الصفوف التي تم تحليلها: {rep.rows_analyzed}',
+             f'📚 الكلمات المستخرجة: {rep.extracted}',
+             f'✅ الكلمات المحفوظة: {rep.saved}',
+             f'♻️ المكررة: {rep.dup_in_file + rep.dup_in_db} (داخل الملف {rep.dup_in_file} / موجودة سابقًا {rep.dup_in_db})',
+             f'🚫 الصفوف المتجاهلة: {ignored} (عناوين {rep.rows_header} / فارغة {rep.rows_empty} / غير صالحة {rep.rows_invalid})']
+    if rep.ai_used:
+        lines.append(f'🤖 AI: استُخدم كحل احتياطي ({rep.ai_chunks} جزء، أضاف {rep.ai_added} كلمة)')
+        for err in rep.ai_errors[:2]: lines.append('⚠️ ' + html.escape(err))
+    elif DEEPSEEK_API_KEY is None or not DEEPSEEK_API_KEY: lines.append('🤖 AI: غير مفعّل')
+    for n in rep.notes[:3]: lines.append('ℹ️ ' + html.escape(n))
+    if rep.failure_reason: lines.append('\n❌ <b>السبب:</b> ' + html.escape(rep.failure_reason))
+    elif saved_entries:
+        lines.append('\n<b>أمثلة مما تم حفظه:</b>')
+        for e in list(saved_entries)[:5]: lines.append(f"• {html.escape(e['word'])} — {html.escape(e['meaning'])}")
+        lines.append('\nللتراجع عن هذا الاستيراد: /import_cancel')
+    elif rep.extracted and not rep.saved: lines.append('\nℹ️ كل الكلمات موجودة مسبقًا في مكتبتك.')
+    return '\n'.join(lines)[:3900]
+
+
+async def upload_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['awaiting_vocab_file'] = True
+    await update.effective_message.reply_text('📂 ابعت ملف الكلمات الآن كمستند. الصيغ: PDF وXLSX وCSV وTXT وDOCX وJSON وHTML. سأحاول فهم الأعمدة والعناوين تلقائيًا (مع OCR لملفات PDF المصورة وAI كحل احتياطي) ثم أحفظ الكلمات وأرسل تقريرًا.')
+
+
+async def file_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    if not doc: return
+    filename = (doc.file_name or '').strip(); ext = Path(filename).suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        await update.message.reply_text('صيغة الملف غير مدعومة. أرسل PDF أو XLSX أو CSV أو TXT أو DOCX أو JSON أو HTML.'); return
+    if doc.file_size and doc.file_size > IMPORT_MAX_BYTES:
+        await update.message.reply_text(f'حجم الملف أكبر من {IMPORT_MAX_BYTES // 1024 // 1024} ميجابايت.'); return
+    status = await update.message.reply_text('⏳ جاري قراءة الملف وتحليل الكلمات...')
+    fd, path = tempfile.mkstemp(suffix=ext); os.close(fd)
+    try:
+        tg_file = await context.bot.get_file(doc.file_id); await tg_file.download_to_drive(path)
+        entries, rep = await smart_import(path, ext, filename)
     except Exception as exc:
-        log.exception('File import failed'); await update.message.reply_text(f'لم أستطع استخراج الكلمات من الملف: {str(exc)[:300]}'); return
+        log.exception('File import failed')
+        await update.message.reply_text(f'تعذر قراءة الملف ({type(exc).__name__}): {str(exc)[:300]}\nتأكد أن الملف غير تالف وغير محمي بكلمة مرور.'); return
     finally:
         if os.path.exists(path): os.remove(path)
-    unique=[]; seen=set()
-    for item in items:
-        key=item['word'].casefold()
-        if key not in seen: seen.add(key); unique.append(item)
-    if not unique:
-        await update.message.reply_text(
-            'لم يتم العثور على كلمات قابلة للاستيراد.\n'
-            f'حالة AI: {"مفعّل" if DEEPSEEK_API_KEY else "غير مفعّل — أضف DEEPSEEK_API_KEY في Railway Variables"}.\n'
-            'تأكد أن الملف غير تالف وأنه يحتوي على نص أو صور واضحة. '
-            'لو PDF مصوّرًا، النسخة الجديدة تستخدم OCR عند تثبيت مكونات Docker المطلوبة.'
-        )
-        return
-    context.user_data['pending_vocab_words']=unique; context.user_data['pending_import_filename']=filename
-    lines=[f'📄 الملف: {html.escape(filename)}',f'استخرجت {len(unique)} مدخلًا. معاينة أول 10:']
-    for i,item in enumerate(unique[:10],1): lines.append(f"\n{i}) {html.escape(item['word'])}\nالمعنى: {html.escape(item['meaning'])}\nالمثال: {html.escape(item['example'])}\nالترجمة: {html.escape(item['translation'])}")
-    lines.append('\nللحفظ اكتب /import_confirm، وللإلغاء /import_cancel.'); await update.message.reply_text('\n'.join(lines),parse_mode='HTML')
-async def import_confirm(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    items=context.user_data.get('pending_vocab_words')
-    if not items: await update.effective_message.reply_text('لا يوجد ملف جاهز للحفظ. استخدم /upload أولًا.'); return
-    uid=update.effective_user.id; existing={w['word'].casefold() for w in get_words(uid)}; saved=skipped=0
-    for item in items:
-        if item['word'].casefold() in existing: skipped+=1; continue
-        add_word(uid,item['word'],item['meaning'],item['example'],item['translation']); existing.add(item['word'].casefold()); saved+=1
-    filename=context.user_data.pop('pending_import_filename','الملف'); context.user_data.pop('pending_vocab_words',None); context.user_data.pop('awaiting_vocab_file',None)
-    await update.effective_message.reply_text(f'✅ تم حفظ {saved} كلمة من {html.escape(filename)}.\nتم تخطي {skipped} كلمة مكررة.',parse_mode='HTML')
-async def import_cancel(update:Update,context:ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop('pending_vocab_words',None); context.user_data.pop('pending_import_filename',None); context.user_data.pop('awaiting_vocab_file',None)
-    await update.effective_message.reply_text('تم إلغاء استيراد الملف.')
+    saved_entries = []
+    if entries:
+        try:
+            save_import(update.effective_user.id, entries, rep)
+            saved_entries = entries
+        except Exception as exc:
+            log.exception('Saving imported words failed'); rep.failure_reason = f'فشل الحفظ في قاعدة البيانات: {type(exc).__name__}: {exc}'
+    context.user_data.pop('awaiting_vocab_file', None)
+    try: await status.delete()
+    except Exception: pass
+    await update.message.reply_text(format_report(rep, saved_entries if rep.saved else ()), parse_mode='HTML')
+
+
+async def import_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text('الاستيراد يتم الآن تلقائيًا عند إرسال الملف ويظهر التقرير مباشرة. للتراجع عن آخر استيراد استخدم /import_cancel')
+
+
+async def import_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    n = undo_last_import(update.effective_user.id)
+    await update.effective_message.reply_text(f'↩️ تم حذف {n} كلمة من آخر استيراد.' if n else 'لا يوجد استيراد سابق للتراجع عنه.')
+
 
 async def text_router(update:Update,context:ContextTypes.DEFAULT_TYPE):
     t=update.message.text or ''; uid=update.effective_user.id
@@ -466,7 +1261,7 @@ async def scheduler(app:Application):
         except Exception: log.exception('Scheduler loop failed')
         await asyncio.sleep(15)
 async def post_init(app:Application):
-    commands=[BotCommand('start','تشغيل البوت'),BotCommand('add','إضافة كلمة'),BotCommand('upload','إضافة ملف كلمات'),BotCommand('next','إرسال كلمة الآن'),BotCommand('interval','تغيير المدة: /interval 1'),BotCommand('pause','إيقاف الإرسال'),BotCommand('resume','استكمال الإرسال'),BotCommand('list','كلماتي'),BotCommand('favorites','كلماتي المحفوظة'),BotCommand('ai','اسأل المدرس AI'),BotCommand('stats','إحصائياتي'),BotCommand('import_confirm','تأكيد حفظ الملف'),BotCommand('import_cancel','إلغاء استيراد الملف')]
+    commands=[BotCommand('start','تشغيل البوت'),BotCommand('add','إضافة كلمة'),BotCommand('upload','إضافة ملف كلمات'),BotCommand('next','إرسال كلمة الآن'),BotCommand('interval','تغيير المدة: /interval 1'),BotCommand('pause','إيقاف الإرسال'),BotCommand('resume','استكمال الإرسال'),BotCommand('list','كلماتي'),BotCommand('favorites','كلماتي المحفوظة'),BotCommand('ai','اسأل المدرس AI'),BotCommand('stats','إحصائياتي'),BotCommand('import_cancel','التراجع عن آخر استيراد ملف')]
     await app.bot.set_my_commands(commands); app.create_task(scheduler(app))
 def main():
     if not TOKEN: raise RuntimeError('BOT_TOKEN is missing. Set it in Railway Variables.')
